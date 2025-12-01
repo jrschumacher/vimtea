@@ -577,8 +577,11 @@ func deleteLine(model *editorModel) tea.Cmd {
 }
 
 func pasteAfter(model *editorModel) tea.Cmd {
-	data := clipboard.Read(clipboard.FmtText)
-	model.yankBuffer = string(data)
+	// Use yankBuffer if set, otherwise fall back to system clipboard
+	if model.yankBuffer == "" {
+		data := clipboard.Read(clipboard.FmtText)
+		model.yankBuffer = string(data)
+	}
 	if model.yankBuffer == "" {
 		return nil
 	}
@@ -663,8 +666,11 @@ func pasteAfter(model *editorModel) tea.Cmd {
 }
 
 func pasteBefore(model *editorModel) tea.Cmd {
-	data := clipboard.Read(clipboard.FmtText)
-	model.yankBuffer = string(data)
+	// Use yankBuffer if set, otherwise fall back to system clipboard
+	if model.yankBuffer == "" {
+		data := clipboard.Read(clipboard.FmtText)
+		model.yankBuffer = string(data)
+	}
 	if model.yankBuffer == "" {
 		return nil
 	}
@@ -731,8 +737,11 @@ func pasteBefore(model *editorModel) tea.Cmd {
 }
 
 func pasteLineAfter(model *editorModel) tea.Cmd {
-	data := clipboard.Read(clipboard.FmtText)
-	model.yankBuffer = string(data)
+	// Use yankBuffer if set, otherwise fall back to system clipboard
+	if model.yankBuffer == "" {
+		data := clipboard.Read(clipboard.FmtText)
+		model.yankBuffer = string(data)
+	}
 	lines := strings.Split(model.yankBuffer[1:], "\n")
 	row := model.cursor.Row
 
@@ -747,8 +756,11 @@ func pasteLineAfter(model *editorModel) tea.Cmd {
 }
 
 func pasteLineBefore(model *editorModel) tea.Cmd {
-	data := clipboard.Read(clipboard.FmtText)
-	model.yankBuffer = string(data)
+	// Use yankBuffer if set, otherwise fall back to system clipboard
+	if model.yankBuffer == "" {
+		data := clipboard.Read(clipboard.FmtText)
+		model.yankBuffer = string(data)
+	}
 	lines := strings.Split(model.yankBuffer[1:], "\n")
 	row := model.cursor.Row
 
