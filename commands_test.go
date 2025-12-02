@@ -728,3 +728,517 @@ func TestMoveToFirstNonWhitespace(t *testing.T) {
 
 	assert.Equal(t, 3, model.cursor.Col, "^ should move to first non-whitespace")
 }
+
+// ============================================================================
+// Paste Operation Tests - Comprehensive coverage
+// ============================================================================
+
+// TestPasteAfter_SingleChar tests pasting a single character after cursor
+func TestPasteAfter_SingleChar(t *testing.T) {
+	editor := NewEditor(WithContent("Hello"))
+	model := editor.(*editorModel)
+
+	model.yankBuffer = "X"
+	model.cursor = newCursor(0, 2) // On 'l'
+
+	pasteBinding := model.registry.FindExact("p", ModeNormal)
+	require.NotNil(t, pasteBinding, "Binding for 'p' not found")
+
+	pasteBinding.Command(model)
+
+	assert.Equal(t, "HelXlo", model.buffer.text(), "Should paste 'X' after position 2")
+	assert.Equal(t, 3, model.cursor.Col, "Cursor should be on the pasted character")
+}
+
+// TestPasteAfter_AtEndOfLine tests pasting at the last column
+func TestPasteAfter_AtEndOfLine(t *testing.T) {
+	editor := NewEditor(WithContent("Hello"))
+	model := editor.(*editorModel)
+
+	model.yankBuffer = "X"
+	model.cursor = newCursor(0, 4) // On 'o' (last char)
+
+	pasteBinding := model.registry.FindExact("p", ModeNormal)
+	require.NotNil(t, pasteBinding, "Binding for 'p' not found")
+
+	pasteBinding.Command(model)
+
+	assert.Equal(t, "HelloX", model.buffer.text(), "Should paste 'X' after last position")
+	assert.Equal(t, 5, model.cursor.Col, "Cursor should be at end")
+}
+
+// TestPasteAfter_MultiLine tests pasting multi-line content after cursor
+func TestPasteAfter_MultiLine(t *testing.T) {
+	editor := NewEditor(WithContent("Hello"))
+	model := editor.(*editorModel)
+
+	model.yankBuffer = "line1\nline2"
+	model.cursor = newCursor(0, 2) // On 'l'
+
+	pasteBinding := model.registry.FindExact("p", ModeNormal)
+	require.NotNil(t, pasteBinding, "Binding for 'p' not found")
+
+	pasteBinding.Command(model)
+
+	expectedLines := []string{
+		"Helline1",
+		"line2lo",
+	}
+	assert.Equal(t, expectedLines[0], model.buffer.Line(0), "First line should be correct")
+	assert.Equal(t, expectedLines[1], model.buffer.Line(1), "Second line should be correct")
+	assert.Equal(t, 2, model.buffer.lineCount(), "Should have 2 lines")
+	assert.Equal(t, 1, model.cursor.Row, "Cursor should be on second line")
+	assert.Equal(t, 4, model.cursor.Col, "Cursor should be at end of pasted content")
+}
+
+// TestPasteAfter_EmptyYankBuffer tests that pasting with empty buffer falls back to clipboard
+func TestPasteAfter_EmptyYankBuffer(t *testing.T) {
+	editor := NewEditor(WithContent("Hello"))
+	model := editor.(*editorModel)
+
+	model.yankBuffer = ""
+	// Note: The paste functions fall back to system clipboard when yankBuffer is empty
+	// We can't reliably test this without mocking the clipboard
+	// This test just ensures no crash occurs
+
+	pasteBinding := model.registry.FindExact("p", ModeNormal)
+	require.NotNil(t, pasteBinding, "Binding for 'p' not found")
+
+	// Should not panic
+	pasteBinding.Command(model)
+}
+
+// TestPasteAfter_CursorPositioning verifies cursor position after paste
+func TestPasteAfter_CursorPositioning(t *testing.T) {
+	editor := NewEditor(WithContent("Hello"))
+	model := editor.(*editorModel)
+
+	model.yankBuffer = "ABC"
+	model.cursor = newCursor(0, 1) // On 'e'
+
+	pasteBinding := model.registry.FindExact("p", ModeNormal)
+	require.NotNil(t, pasteBinding, "Binding for 'p' not found")
+
+	pasteBinding.Command(model)
+
+	assert.Equal(t, "HeABCllo", model.buffer.text(), "Should paste correctly")
+	assert.Equal(t, 4, model.cursor.Col, "Cursor should be at end of pasted text")
+}
+
+// TestPasteBefore_SingleChar tests pasting a single character before cursor
+func TestPasteBefore_SingleChar(t *testing.T) {
+	editor := NewEditor(WithContent("Hello"))
+	model := editor.(*editorModel)
+
+	model.yankBuffer = "X"
+	model.cursor = newCursor(0, 2) // On 'l'
+
+	pasteBinding := model.registry.FindExact("P", ModeNormal)
+	require.NotNil(t, pasteBinding, "Binding for 'P' not found")
+
+	pasteBinding.Command(model)
+
+	assert.Equal(t, "HeXllo", model.buffer.text(), "Should paste 'X' before position 2")
+	assert.Equal(t, 2, model.cursor.Col, "Cursor should be on the pasted character")
+}
+
+// TestPasteBefore_AtStartOfLine tests pasting at column 0
+func TestPasteBefore_AtStartOfLine(t *testing.T) {
+	editor := NewEditor(WithContent("Hello"))
+	model := editor.(*editorModel)
+
+	model.yankBuffer = "X"
+	model.cursor = newCursor(0, 0) // At start
+
+	pasteBinding := model.registry.FindExact("P", ModeNormal)
+	require.NotNil(t, pasteBinding, "Binding for 'P' not found")
+
+	pasteBinding.Command(model)
+
+	assert.Equal(t, "XHello", model.buffer.text(), "Should paste 'X' before position 0")
+	assert.Equal(t, 0, model.cursor.Col, "Cursor should be at position 0")
+}
+
+// TestPasteBefore_MultiLine tests pasting multi-line content before cursor
+func TestPasteBefore_MultiLine(t *testing.T) {
+	editor := NewEditor(WithContent("Hello"))
+	model := editor.(*editorModel)
+
+	model.yankBuffer = "line1\nline2"
+	model.cursor = newCursor(0, 2) // On 'l'
+
+	pasteBinding := model.registry.FindExact("P", ModeNormal)
+	require.NotNil(t, pasteBinding, "Binding for 'P' not found")
+
+	pasteBinding.Command(model)
+
+	expectedLines := []string{
+		"Heline1",
+		"line2llo",
+	}
+	assert.Equal(t, expectedLines[0], model.buffer.Line(0), "First line should be correct")
+	assert.Equal(t, expectedLines[1], model.buffer.Line(1), "Second line should be correct")
+	assert.Equal(t, 2, model.buffer.lineCount(), "Should have 2 lines")
+	assert.Equal(t, 0, model.cursor.Row, "Cursor should still be on first line")
+	// Cursor should be at position 2 (insertPos) + 5 (len("line1")) - 1 (normal mode) = 6
+	assert.Equal(t, 6, model.cursor.Col, "Cursor should be at end of first pasted line")
+}
+
+// TestPasteBefore_EmptyYankBuffer tests that pasting with empty buffer falls back to clipboard
+func TestPasteBefore_EmptyYankBuffer(t *testing.T) {
+	editor := NewEditor(WithContent("Hello"))
+	model := editor.(*editorModel)
+
+	model.yankBuffer = ""
+	// Note: The paste functions fall back to system clipboard when yankBuffer is empty
+	// We can't reliably test this without mocking the clipboard
+	// This test just ensures no crash occurs
+
+	pasteBinding := model.registry.FindExact("P", ModeNormal)
+	require.NotNil(t, pasteBinding, "Binding for 'P' not found")
+
+	// Should not panic
+	pasteBinding.Command(model)
+}
+
+// TestPasteBefore_CursorPositioning verifies cursor position after paste
+func TestPasteBefore_CursorPositioning(t *testing.T) {
+	editor := NewEditor(WithContent("Hello"))
+	model := editor.(*editorModel)
+
+	model.yankBuffer = "ABC"
+	model.cursor = newCursor(0, 3) // On second 'l'
+
+	pasteBinding := model.registry.FindExact("P", ModeNormal)
+	require.NotNil(t, pasteBinding, "Binding for 'P' not found")
+
+	pasteBinding.Command(model)
+
+	assert.Equal(t, "HelABClo", model.buffer.text(), "Should paste correctly")
+	assert.Equal(t, 5, model.cursor.Col, "Cursor should be at end of pasted text")
+}
+
+// TestPasteLineBefore_SingleLine tests inserting a single line above current
+func TestPasteLineBefore_SingleLine(t *testing.T) {
+	editor := NewEditor(WithContent("Line 1\nLine 2\nLine 3"))
+	model := editor.(*editorModel)
+
+	model.yankBuffer = "\nNew line"
+	model.cursor = newCursor(1, 0) // On Line 2
+
+	pasteBinding := model.registry.FindExact("P", ModeNormal)
+	require.NotNil(t, pasteBinding, "Binding for 'P' not found")
+
+	pasteBinding.Command(model)
+
+	expectedLines := []string{
+		"Line 1",
+		"New line",
+		"Line 2",
+		"Line 3",
+	}
+	assert.Equal(t, 4, model.buffer.lineCount(), "Should have 4 lines")
+	assert.Equal(t, expectedLines[0], model.buffer.Line(0), "Line 0 should be correct")
+	assert.Equal(t, expectedLines[1], model.buffer.Line(1), "Line 1 should be 'New line'")
+	assert.Equal(t, expectedLines[2], model.buffer.Line(2), "Line 2 should be 'Line 2'")
+	assert.Equal(t, 0, model.cursor.Col, "Cursor should be at col 0")
+}
+
+// TestPasteLineBefore_MultipleLines tests inserting multiple lines above current
+func TestPasteLineBefore_MultipleLines(t *testing.T) {
+	editor := NewEditor(WithContent("Line 1\nLine 2\nLine 3"))
+	model := editor.(*editorModel)
+
+	model.yankBuffer = "\nNew line 1\nNew line 2"
+	model.cursor = newCursor(1, 0) // On Line 2
+
+	pasteBinding := model.registry.FindExact("P", ModeNormal)
+	require.NotNil(t, pasteBinding, "Binding for 'P' not found")
+
+	pasteBinding.Command(model)
+
+	assert.Equal(t, 5, model.buffer.lineCount(), "Should have 5 lines")
+	assert.Equal(t, "Line 1", model.buffer.Line(0), "Line 0 should be unchanged")
+	assert.Equal(t, "New line 1", model.buffer.Line(1), "Line 1 should be 'New line 1'")
+	assert.Equal(t, "New line 2", model.buffer.Line(2), "Line 2 should be 'New line 2'")
+	assert.Equal(t, "Line 2", model.buffer.Line(3), "Line 3 should be 'Line 2'")
+	assert.Equal(t, 0, model.cursor.Col, "Cursor should be at col 0")
+}
+
+// TestPasteLineBefore_AtFirstLine tests inserting above row 0
+func TestPasteLineBefore_AtFirstLine(t *testing.T) {
+	editor := NewEditor(WithContent("Line 1\nLine 2"))
+	model := editor.(*editorModel)
+
+	model.yankBuffer = "\nNew first line"
+	model.cursor = newCursor(0, 0) // At first line
+
+	pasteBinding := model.registry.FindExact("P", ModeNormal)
+	require.NotNil(t, pasteBinding, "Binding for 'P' not found")
+
+	pasteBinding.Command(model)
+
+	assert.Equal(t, 3, model.buffer.lineCount(), "Should have 3 lines")
+	assert.Equal(t, "New first line", model.buffer.Line(0), "First line should be 'New first line'")
+	assert.Equal(t, "Line 1", model.buffer.Line(1), "Second line should be 'Line 1'")
+}
+
+// TestPasteLineBefore_CursorPosition tests cursor positioning after line paste
+func TestPasteLineBefore_CursorPosition(t *testing.T) {
+	editor := NewEditor(WithContent("Line 1\nLine 2\nLine 3"))
+	model := editor.(*editorModel)
+
+	model.yankBuffer = "\nInserted"
+	model.cursor = newCursor(1, 3) // Middle of Line 2
+
+	pasteBinding := model.registry.FindExact("P", ModeNormal)
+	require.NotNil(t, pasteBinding, "Binding for 'P' not found")
+
+	pasteBinding.Command(model)
+
+	assert.Equal(t, 0, model.cursor.Col, "Cursor should be at col 0 after line paste")
+	// Cursor row should remain at 1 (the first inserted line)
+}
+
+// TestPasteLineAfter_SingleLine tests inserting a single line below current
+func TestPasteLineAfter_SingleLine(t *testing.T) {
+	editor := NewEditor(WithContent("Line 1\nLine 2\nLine 3"))
+	model := editor.(*editorModel)
+
+	model.yankBuffer = "\nNew line"
+	model.cursor = newCursor(1, 0) // On Line 2
+
+	pasteBinding := model.registry.FindExact("p", ModeNormal)
+	require.NotNil(t, pasteBinding, "Binding for 'p' not found")
+
+	pasteBinding.Command(model)
+
+	expectedLines := []string{
+		"Line 1",
+		"Line 2",
+		"New line",
+		"Line 3",
+	}
+	assert.Equal(t, 4, model.buffer.lineCount(), "Should have 4 lines")
+	assert.Equal(t, expectedLines[0], model.buffer.Line(0), "Line 0 should be correct")
+	assert.Equal(t, expectedLines[1], model.buffer.Line(1), "Line 1 should be 'Line 2'")
+	assert.Equal(t, expectedLines[2], model.buffer.Line(2), "Line 2 should be 'New line'")
+	assert.Equal(t, 2, model.cursor.Row, "Cursor should move to new line")
+	assert.Equal(t, 0, model.cursor.Col, "Cursor should be at col 0")
+}
+
+// TestPasteLineAfter_MultipleLines tests inserting multiple lines below current
+func TestPasteLineAfter_MultipleLines(t *testing.T) {
+	editor := NewEditor(WithContent("Line 1\nLine 2\nLine 3"))
+	model := editor.(*editorModel)
+
+	model.yankBuffer = "\nNew line 1\nNew line 2"
+	model.cursor = newCursor(0, 0) // On Line 1
+
+	pasteBinding := model.registry.FindExact("p", ModeNormal)
+	require.NotNil(t, pasteBinding, "Binding for 'p' not found")
+
+	pasteBinding.Command(model)
+
+	assert.Equal(t, 5, model.buffer.lineCount(), "Should have 5 lines")
+	assert.Equal(t, "Line 1", model.buffer.Line(0), "Line 0 should be unchanged")
+	assert.Equal(t, "New line 1", model.buffer.Line(1), "Line 1 should be 'New line 1'")
+	assert.Equal(t, "New line 2", model.buffer.Line(2), "Line 2 should be 'New line 2'")
+	assert.Equal(t, "Line 2", model.buffer.Line(3), "Line 3 should be 'Line 2'")
+	assert.Equal(t, 1, model.cursor.Row, "Cursor should be on first inserted line")
+	assert.Equal(t, 0, model.cursor.Col, "Cursor should be at col 0")
+}
+
+// TestPasteLineAfter_AtLastLine tests inserting below the last line
+func TestPasteLineAfter_AtLastLine(t *testing.T) {
+	editor := NewEditor(WithContent("Line 1\nLine 2"))
+	model := editor.(*editorModel)
+
+	model.yankBuffer = "\nNew last line"
+	model.cursor = newCursor(1, 0) // At last line
+
+	pasteBinding := model.registry.FindExact("p", ModeNormal)
+	require.NotNil(t, pasteBinding, "Binding for 'p' not found")
+
+	pasteBinding.Command(model)
+
+	assert.Equal(t, 3, model.buffer.lineCount(), "Should have 3 lines")
+	assert.Equal(t, "Line 1", model.buffer.Line(0), "First line should be unchanged")
+	assert.Equal(t, "Line 2", model.buffer.Line(1), "Second line should be unchanged")
+	assert.Equal(t, "New last line", model.buffer.Line(2), "Last line should be 'New last line'")
+	assert.Equal(t, 2, model.cursor.Row, "Cursor should be on new line")
+	assert.Equal(t, 0, model.cursor.Col, "Cursor should be at col 0")
+}
+
+// TestPasteLineAfter_CursorPosition tests cursor positioning after line paste
+func TestPasteLineAfter_CursorPosition(t *testing.T) {
+	editor := NewEditor(WithContent("Line 1\nLine 2\nLine 3"))
+	model := editor.(*editorModel)
+
+	model.yankBuffer = "\nInserted"
+	model.cursor = newCursor(1, 3) // Middle of Line 2
+
+	pasteBinding := model.registry.FindExact("p", ModeNormal)
+	require.NotNil(t, pasteBinding, "Binding for 'p' not found")
+
+	pasteBinding.Command(model)
+
+	assert.Equal(t, 0, model.cursor.Col, "Cursor should be at col 0 after line paste")
+	assert.Equal(t, 2, model.cursor.Row, "Cursor should be at row 2 (inserted line)")
+}
+
+// ============================================================================
+// Insert Mode Arrow Key Tests - Coverage for handleArrowKeys
+// ============================================================================
+
+func TestHandleArrowKeys_Up(t *testing.T) {
+	editor := NewEditor(WithContent("Line 1\nLine 2\nLine 3"))
+	model := editor.(*editorModel)
+
+	// Enter insert mode
+	model.mode = ModeInsert
+	model.cursor = newCursor(1, 2) // On Line 2, column 2
+	model.desiredCol = 2            // Set desired column for vertical movement
+
+	// Get the up arrow binding for insert mode
+	upBinding := model.registry.FindExact("up", ModeInsert)
+	require.NotNil(t, upBinding, "Binding for 'up' in insert mode not found")
+
+	upBinding.Command(model)
+
+	assert.Equal(t, 0, model.cursor.Row, "Up arrow should move cursor up one row")
+	assert.Equal(t, 2, model.cursor.Col, "Column should be preserved when moving up")
+}
+
+func TestHandleArrowKeys_Down(t *testing.T) {
+	editor := NewEditor(WithContent("Line 1\nLine 2\nLine 3"))
+	model := editor.(*editorModel)
+
+	// Enter insert mode
+	model.mode = ModeInsert
+	model.cursor = newCursor(1, 2) // On Line 2, column 2
+	model.desiredCol = 2            // Set desired column for vertical movement
+
+	// Get the down arrow binding for insert mode
+	downBinding := model.registry.FindExact("down", ModeInsert)
+	require.NotNil(t, downBinding, "Binding for 'down' in insert mode not found")
+
+	downBinding.Command(model)
+
+	assert.Equal(t, 2, model.cursor.Row, "Down arrow should move cursor down one row")
+	assert.Equal(t, 2, model.cursor.Col, "Column should be preserved when moving down")
+}
+
+func TestHandleArrowKeys_Left(t *testing.T) {
+	editor := NewEditor(WithContent("Line 1\nLine 2\nLine 3"))
+	model := editor.(*editorModel)
+
+	// Enter insert mode
+	model.mode = ModeInsert
+	model.cursor = newCursor(1, 2) // On Line 2, column 2
+
+	// Get the left arrow binding for insert mode
+	leftBinding := model.registry.FindExact("left", ModeInsert)
+	require.NotNil(t, leftBinding, "Binding for 'left' in insert mode not found")
+
+	leftBinding.Command(model)
+
+	assert.Equal(t, 1, model.cursor.Row, "Row should remain the same")
+	assert.Equal(t, 1, model.cursor.Col, "Left arrow should move cursor left one column")
+}
+
+func TestHandleArrowKeys_Right(t *testing.T) {
+	editor := NewEditor(WithContent("Line 1\nLine 2\nLine 3"))
+	model := editor.(*editorModel)
+
+	// Enter insert mode
+	model.mode = ModeInsert
+	model.cursor = newCursor(1, 2) // On Line 2, column 2
+
+	// Get the right arrow binding for insert mode
+	rightBinding := model.registry.FindExact("right", ModeInsert)
+	require.NotNil(t, rightBinding, "Binding for 'right' in insert mode not found")
+
+	rightBinding.Command(model)
+
+	assert.Equal(t, 1, model.cursor.Row, "Row should remain the same")
+	assert.Equal(t, 3, model.cursor.Col, "Right arrow should move cursor right one column")
+}
+
+func TestHandleArrowKeys_UpAtFirstLine(t *testing.T) {
+	editor := NewEditor(WithContent("Line 1\nLine 2\nLine 3"))
+	model := editor.(*editorModel)
+
+	// Enter insert mode at first line
+	model.mode = ModeInsert
+	model.cursor = newCursor(0, 2) // On Line 1, column 2
+	model.desiredCol = 2            // Set desired column for vertical movement
+
+	// Get the up arrow binding for insert mode
+	upBinding := model.registry.FindExact("up", ModeInsert)
+	require.NotNil(t, upBinding, "Binding for 'up' in insert mode not found")
+
+	upBinding.Command(model)
+
+	assert.Equal(t, 0, model.cursor.Row, "Up arrow at first line should be no-op (stay at row 0)")
+	assert.Equal(t, 2, model.cursor.Col, "Column should remain unchanged")
+}
+
+func TestHandleArrowKeys_DownAtLastLine(t *testing.T) {
+	editor := NewEditor(WithContent("Line 1\nLine 2\nLine 3"))
+	model := editor.(*editorModel)
+
+	// Enter insert mode at last line
+	model.mode = ModeInsert
+	model.cursor = newCursor(2, 2) // On Line 3 (last line), column 2
+	model.desiredCol = 2            // Set desired column for vertical movement
+
+	// Get the down arrow binding for insert mode
+	downBinding := model.registry.FindExact("down", ModeInsert)
+	require.NotNil(t, downBinding, "Binding for 'down' in insert mode not found")
+
+	downBinding.Command(model)
+
+	assert.Equal(t, 2, model.cursor.Row, "Down arrow at last line should be no-op (stay at row 2)")
+	assert.Equal(t, 2, model.cursor.Col, "Column should remain unchanged")
+}
+
+func TestHandleArrowKeys_LeftAtStartOfLine(t *testing.T) {
+	editor := NewEditor(WithContent("Line 1\nLine 2\nLine 3"))
+	model := editor.(*editorModel)
+
+	// Enter insert mode at start of line
+	model.mode = ModeInsert
+	model.cursor = newCursor(1, 0) // On Line 2, column 0
+
+	// Get the left arrow binding for insert mode
+	leftBinding := model.registry.FindExact("left", ModeInsert)
+	require.NotNil(t, leftBinding, "Binding for 'left' in insert mode not found")
+
+	leftBinding.Command(model)
+
+	assert.Equal(t, 1, model.cursor.Row, "Row should remain unchanged")
+	assert.Equal(t, 0, model.cursor.Col, "Left arrow at start of line should be no-op (stay at col 0)")
+}
+
+func TestHandleArrowKeys_RightAtEndOfLine(t *testing.T) {
+	editor := NewEditor(WithContent("Line 1\nLine 2\nLine 3"))
+	model := editor.(*editorModel)
+
+	// Enter insert mode at end of line
+	model.mode = ModeInsert
+	// Line 2 is "Line 2" (6 characters, last index is 5)
+	model.cursor = newCursor(1, 5) // On Line 2, at last valid position
+
+	// Get the right arrow binding for insert mode
+	rightBinding := model.registry.FindExact("right", ModeInsert)
+	require.NotNil(t, rightBinding, "Binding for 'right' in insert mode not found")
+
+	rightBinding.Command(model)
+
+	// In normal mode, right arrow is constrained to lineLength - 1
+	// But the exact behavior depends on moveCursorRight implementation
+	assert.Equal(t, 1, model.cursor.Row, "Row should remain unchanged")
+	// The cursor should not move beyond the end of the line (lineLength - 1 = 5)
+	assert.Equal(t, 5, model.cursor.Col, "Right arrow at end of line should be no-op")
+}
