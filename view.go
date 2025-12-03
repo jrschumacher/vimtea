@@ -10,6 +10,15 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
+// decodeRuneAt decodes a rune at the given byte offset in a string.
+// Returns the rune and its byte width.
+func decodeRuneAt(s string, byteOffset int) (rune, int) {
+	if byteOffset >= len(s) {
+		return utf8.RuneError, 0
+	}
+	return utf8.DecodeRuneInString(s[byteOffset:])
+}
+
 // Regular expression for matching ANSI escape sequences
 // Used to correctly calculate visible text length with syntax highlighting
 var ansiRegex = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
@@ -21,6 +30,7 @@ func renderTab(col int) string {
 }
 
 // visualLength calculates the visual length of a string, counting tabs as tabWidth spaces
+// and wide characters (CJK, emojis) as 2 cells
 func visualLength(s string, startCol int) int {
 	length := 0
 	for _, r := range s {
@@ -29,30 +39,31 @@ func visualLength(s string, startCol int) int {
 			spaces := tabWidth - ((startCol + length) % tabWidth)
 			length += spaces
 		} else {
-			length++
+			// Use proper width for wide characters
+			length += runeWidth(r)
 		}
 	}
 	return length
 }
 
 // bufferToVisualPosition converts a buffer position to a visual position
-// This accounts for tabs that visually occupy multiple columns
+// This accounts for tabs and wide characters (CJK, emojis) that visually occupy multiple columns.
+// bufferCol is a character (rune) index, safe for multi-byte UTF-8 characters.
 func bufferToVisualPosition(line string, bufferCol int) int {
-	if bufferCol > len(line) {
-		bufferCol = len(line)
+	runes := []rune(line)
+	if bufferCol > len(runes) {
+		bufferCol = len(runes)
 	}
 
 	visualCol := 0
-	for i, r := range line {
-		if i >= bufferCol {
-			break
-		}
-
+	for i := 0; i < bufferCol && i < len(runes); i++ {
+		r := runes[i]
 		if r == '\t' {
 			spaces := tabWidth - (visualCol % tabWidth)
 			visualCol += spaces
 		} else {
-			visualCol++
+			// Use proper width for wide characters (CJK, emojis)
+			visualCol += runeWidth(r)
 		}
 	}
 	return visualCol
@@ -70,7 +81,7 @@ func renderLineWithTabs(line string) string {
 			visualCol += spaces
 		} else {
 			sb.WriteRune(r)
-			visualCol++
+			visualCol += runeWidth(r) // Account for wide characters (CJK, emojis)
 		}
 	}
 
@@ -96,6 +107,11 @@ func (m *editorModel) View() string {
 }
 
 func (m *editorModel) renderContent() string {
+	// Use wrapped rendering if word wrap is enabled
+	if m.wordWrap && len(m.wrapMap) > 0 {
+		return m.renderContentWrapped()
+	}
+
 	var sb strings.Builder
 
 	var selStart, selEnd Cursor
@@ -124,6 +140,444 @@ func (m *editorModel) renderContent() string {
 	return sb.String()
 }
 
+// renderContentWrapped renders the editor content with word wrapping enabled.
+// It iterates over visible screen rows, mapping each back to its buffer line.
+func (m *editorModel) renderContentWrapped() string {
+	var sb strings.Builder
+
+	var selStart, selEnd Cursor
+	if m.mode == ModeVisual {
+		selStart, selEnd = m.GetSelectionBoundary()
+	}
+
+	// Calculate total screen lines for bounds checking
+	totalLines := totalScreenLines(m.wrapMap)
+
+	// Iterate through visible screen rows
+	for screenRow := 0; screenRow < m.height; screenRow++ {
+		actualScreenRow := screenRow + m.viewport.YOffset
+
+		// Check if we're past the end of content
+		if actualScreenRow >= totalLines {
+			sb.WriteString(m.renderLineNumber(-1, -1)) // Empty line number
+			sb.WriteString("\n")
+			continue
+		}
+
+		bufLine, wrapIdx := screenRowToBufferLine(actualScreenRow, m.wrapMap)
+
+		// Render line number (only show on first wrap segment)
+		sb.WriteString(m.renderWrappedLineNumber(bufLine, wrapIdx))
+
+		// Get the content for this screen row
+		line := m.buffer.Line(bufLine)
+		wrapInfo := m.wrapMap[bufLine]
+		segment := getWrapSegmentContent(line, wrapIdx, wrapInfo)
+
+		// Calculate buffer column range for this segment
+		startCol := 0
+		if wrapIdx > 0 && wrapIdx-1 < len(wrapInfo.BreakPoints) {
+			startCol = wrapInfo.BreakPoints[wrapIdx-1]
+		}
+
+		inVisualSelection := m.mode == ModeVisual && bufLine >= selStart.Row && bufLine <= selEnd.Row
+		sb.WriteString(m.renderWrappedSegment(segment, bufLine, startCol, wrapIdx, inVisualSelection, selStart, selEnd))
+		sb.WriteString("\n")
+	}
+
+	return sb.String()
+}
+
+// renderWrappedLineNumber renders the line number for a wrapped line.
+// Only the first wrap segment shows the actual line number;
+// subsequent segments show a continuation marker.
+func (m *editorModel) renderWrappedLineNumber(bufLine int, wrapIdx int) string {
+	if bufLine < 0 || bufLine >= m.buffer.lineCount() {
+		return m.lineNumberStyle.Render("    ")
+	}
+
+	if wrapIdx == 0 {
+		// First segment - show line number
+		lineNum := bufLine + 1
+		if bufLine == m.cursor.Row {
+			return m.currentLineNumberStyle.Render(fmt.Sprintf("%4d", lineNum))
+		}
+
+		if m.relativeNumbers {
+			distance := abs(bufLine - m.cursor.Row)
+			return m.lineNumberStyle.Render(fmt.Sprintf("%4d", distance))
+		}
+
+		return m.lineNumberStyle.Render(fmt.Sprintf("%4d", lineNum))
+	}
+
+	// Continuation segment - show wrap marker
+	if bufLine == m.cursor.Row {
+		return m.currentLineNumberStyle.Render("   ↪")
+	}
+	return m.lineNumberStyle.Render("   ↪")
+}
+
+// renderWrappedSegment renders a single wrap segment of a line.
+func (m *editorModel) renderWrappedSegment(segment string, bufLine int, startCol int, wrapIdx int, inVisualSelection bool, selStart, selEnd Cursor) string {
+	displaySegment := renderLineWithTabs(segment)
+
+	// Handle visual line selection (entire line highlighted)
+	if m.mode == ModeVisual && m.isVisualLine && inVisualSelection {
+		return m.selectedStyle.Render(displaySegment)
+	}
+
+	// Handle yank highlight
+	if m.mode != ModeVisual && m.yankHighlight.Active && m.isLineInYankHighlight(bufLine) {
+		return m.renderWrappedSegmentWithYankHighlight(segment, bufLine, startCol)
+	}
+
+	// Apply syntax highlighting
+	var highlightedSegment string
+	if m.highlighter != nil && m.highlighter.enabled {
+		highlightedSegment = m.highlighter.HighlightLine(displaySegment)
+	} else {
+		highlightedSegment = displaySegment
+	}
+
+	// Check if cursor is on this line and in this segment
+	cursorInSegment := bufLine == m.cursor.Row && m.isCursorInSegment(wrapIdx)
+
+	if cursorInSegment {
+		cursorColInSegment := m.cursor.Col - startCol
+		segmentRuneLen := runeLen(segment)
+		if segmentRuneLen == 0 && cursorColInSegment == 0 {
+			return m.renderCursor(" ")
+		}
+
+		if cursorColInSegment >= segmentRuneLen {
+			return highlightedSegment + m.renderCursor(" ")
+		}
+
+		if m.mode == ModeVisual && !m.isVisualLine && inVisualSelection {
+			return m.renderWrappedSegmentWithCursorInVisualSelection(segment, bufLine, startCol, selStart, selEnd)
+		}
+
+		if m.highlighter != nil && m.highlighter.enabled && displaySegment != highlightedSegment {
+			return m.renderSyntaxHighlightedCursorSegment(highlightedSegment, segment, cursorColInSegment)
+		}
+
+		return m.renderCursorInSegment(segment, cursorColInSegment)
+	}
+
+	// Handle visual selection without cursor
+	if m.mode == ModeVisual && !m.isVisualLine && inVisualSelection {
+		return m.renderWrappedSegmentInVisualSelection(segment, bufLine, startCol, selStart, selEnd)
+	}
+
+	return highlightedSegment
+}
+
+// isCursorInSegment checks if the cursor is in the current wrap segment.
+func (m *editorModel) isCursorInSegment(wrapIdx int) bool {
+	if m.cursor.Row >= len(m.wrapMap) {
+		return wrapIdx == 0
+	}
+
+	info := m.wrapMap[m.cursor.Row]
+	cursorWrapIdx := 0
+
+	for i, bp := range info.BreakPoints {
+		if m.cursor.Col < bp {
+			break
+		}
+		cursorWrapIdx = i + 1
+	}
+
+	return cursorWrapIdx == wrapIdx
+}
+
+// renderCursorInSegment renders a segment with the cursor at a specific column.
+// cursorCol is a character (rune) index, not a byte index.
+func (m *editorModel) renderCursorInSegment(segment string, cursorCol int) string {
+	var sb strings.Builder
+	visualCol := 0
+	runes := []rune(segment)
+
+	// Process characters up to the cursor position
+	for i := 0; i < cursorCol && i < len(runes); i++ {
+		r := runes[i]
+		if r == '\t' {
+			spaces := tabWidth - (visualCol % tabWidth)
+			sb.WriteString(strings.Repeat(" ", spaces))
+			visualCol += spaces
+		} else {
+			sb.WriteRune(r)
+			visualCol += runeWidth(r)
+		}
+	}
+
+	// Handle cursor character
+	if cursorCol < len(runes) {
+		cursorRune := runes[cursorCol]
+		if cursorRune == '\t' {
+			sb.WriteString(m.renderCursor(" "))
+			spaces := tabWidth - 1 - (visualCol % tabWidth)
+			if spaces > 0 {
+				sb.WriteString(strings.Repeat(" ", spaces))
+			}
+			visualCol += tabWidth - (visualCol % tabWidth)
+		} else {
+			sb.WriteString(m.renderCursor(string(cursorRune)))
+			visualCol += runeWidth(cursorRune)
+		}
+	} else {
+		sb.WriteString(m.renderCursor(" "))
+		visualCol++
+	}
+
+	// Process remaining characters after cursor
+	for i := cursorCol + 1; i < len(runes); i++ {
+		r := runes[i]
+		if r == '\t' {
+			spaces := tabWidth - (visualCol % tabWidth)
+			sb.WriteString(strings.Repeat(" ", spaces))
+			visualCol += spaces
+		} else {
+			sb.WriteRune(r)
+			visualCol += runeWidth(r)
+		}
+	}
+
+	return sb.String()
+}
+
+// renderSyntaxHighlightedCursorSegment renders a syntax-highlighted segment with cursor.
+// cursorCol is a character (rune) index, not a byte index.
+func (m *editorModel) renderSyntaxHighlightedCursorSegment(highlightedSegment, plainSegment string, cursorCol int) string {
+	// Use similar logic to renderSyntaxHighlightedCursorLine but for a segment
+	plainRunes := []rune(plainSegment)
+	if cursorCol >= len(plainRunes) {
+		return highlightedSegment + m.renderCursor(" ")
+	}
+
+	visualCursorPos := bufferToVisualPosition(plainSegment, cursorCol)
+
+	var cursorChar string
+	if cursorCol < len(plainRunes) {
+		if plainRunes[cursorCol] == '\t' {
+			cursorChar = " "
+		} else {
+			cursorChar = string(plainRunes[cursorCol])
+		}
+	} else {
+		cursorChar = " "
+	}
+
+	if cursorCol < len(plainRunes) && plainRunes[cursorCol] == '\t' {
+		return m.renderCursorInSegment(plainSegment, cursorCol)
+	}
+
+	ansiMatches := ansiRegex.FindAllStringIndex(highlightedSegment, -1)
+
+	// Match the visual position in the highlighted segment
+	// We need to iterate by runes, not bytes, to correctly handle multi-byte UTF-8
+	// visibleIdx tracks the visual (screen cell) position, accounting for wide characters
+	visibleIdx := 0
+	cursorHighlightBytePos := -1
+	cursorRuneWidth := 1
+
+	highlightedBytes := []byte(highlightedSegment)
+	i := 0
+	for i < len(highlightedBytes) {
+		// Check if we're at an ANSI escape sequence
+		isAnsi := false
+		for _, match := range ansiMatches {
+			if match[0] == i {
+				i = match[1]
+				isAnsi = true
+				break
+			}
+		}
+
+		if isAnsi {
+			continue
+		}
+
+		if visibleIdx == visualCursorPos {
+			cursorHighlightBytePos = i
+			// Decode the rune at this position to know how many bytes to skip
+			_, size := decodeRuneAt(highlightedSegment, i)
+			cursorRuneWidth = size
+			break
+		}
+
+		// Decode the rune at this position to advance correctly
+		r, size := decodeRuneAt(highlightedSegment, i)
+		visibleIdx += runeWidth(r) // Increment by visual width, not by 1
+		i += size
+	}
+
+	if cursorHighlightBytePos == -1 {
+		return m.renderCursorInSegment(plainSegment, cursorCol)
+	}
+
+	var ansiBeforeCursor string
+	for _, match := range ansiMatches {
+		if match[0] < cursorHighlightBytePos {
+			ansiBeforeCursor += highlightedSegment[match[0]:match[1]]
+		}
+	}
+
+	var sb strings.Builder
+	sb.WriteString(highlightedSegment[:cursorHighlightBytePos])
+	sb.WriteString("\x1b[0m")
+	sb.WriteString(m.renderCursor(cursorChar))
+	sb.WriteString(ansiBeforeCursor)
+
+	afterCursorStart := cursorHighlightBytePos + cursorRuneWidth
+	if afterCursorStart < len(highlightedSegment) {
+		for _, match := range ansiMatches {
+			if afterCursorStart >= match[0] && afterCursorStart < match[1] {
+				afterCursorStart = match[1]
+				break
+			}
+		}
+		sb.WriteString(highlightedSegment[afterCursorStart:])
+	}
+
+	return sb.String()
+}
+
+// renderWrappedSegmentWithYankHighlight renders a segment with yank highlighting.
+func (m *editorModel) renderWrappedSegmentWithYankHighlight(segment string, bufLine int, startCol int) string {
+	// For now, just render with basic yank highlight
+	// This could be made more sophisticated to handle partial highlighting
+	highlightStyle := lipgloss.NewStyle().Background(lipgloss.Color("7"))
+	return highlightStyle.Render(renderLineWithTabs(segment))
+}
+
+// renderWrappedSegmentInVisualSelection renders a segment that's part of visual selection.
+// startCol and selection columns are character (rune) indices, not byte indices.
+func (m *editorModel) renderWrappedSegmentInVisualSelection(segment string, bufLine int, startCol int, selStart, selEnd Cursor) string {
+	var sb strings.Builder
+	runes := []rune(segment)
+
+	// Get selection boundaries relative to the segment
+	segSelStart := 0
+	if bufLine == selStart.Row {
+		segSelStart = max(0, selStart.Col-startCol)
+	}
+
+	segSelEnd := len(runes)
+	if bufLine == selEnd.Row {
+		segSelEnd = min(len(runes), selEnd.Col-startCol+1)
+	}
+
+	// If selection doesn't intersect this segment
+	if segSelStart >= len(runes) || segSelEnd <= 0 {
+		return renderLineWithTabs(segment)
+	}
+
+	curVisualPos := 0
+	for i, r := range runes {
+		if i < segSelStart {
+			if r == '\t' {
+				spaces := tabWidth - (curVisualPos % tabWidth)
+				sb.WriteString(strings.Repeat(" ", spaces))
+				curVisualPos += spaces
+			} else {
+				sb.WriteRune(r)
+				curVisualPos += runeWidth(r)
+			}
+		} else if i < segSelEnd {
+			if r == '\t' {
+				spaces := tabWidth - (curVisualPos % tabWidth)
+				sb.WriteString(m.selectedStyle.Render(strings.Repeat(" ", spaces)))
+				curVisualPos += spaces
+			} else {
+				sb.WriteString(m.selectedStyle.Render(string(r)))
+				curVisualPos += runeWidth(r)
+			}
+		} else {
+			if r == '\t' {
+				spaces := tabWidth - (curVisualPos % tabWidth)
+				sb.WriteString(strings.Repeat(" ", spaces))
+				curVisualPos += spaces
+			} else {
+				sb.WriteRune(r)
+				curVisualPos += runeWidth(r)
+			}
+		}
+	}
+
+	return sb.String()
+}
+
+// renderWrappedSegmentWithCursorInVisualSelection renders a segment with cursor in visual selection.
+// startCol and cursor/selection columns are character (rune) indices, not byte indices.
+func (m *editorModel) renderWrappedSegmentWithCursorInVisualSelection(segment string, bufLine int, startCol int, selStart, selEnd Cursor) string {
+	var sb strings.Builder
+	runes := []rune(segment)
+
+	// Get selection boundaries relative to the segment
+	segSelStart := 0
+	if bufLine == selStart.Row {
+		segSelStart = max(0, selStart.Col-startCol)
+	}
+
+	segSelEnd := len(runes)
+	if bufLine == selEnd.Row {
+		segSelEnd = min(len(runes), selEnd.Col-startCol+1)
+	}
+
+	cursorColInSegment := m.cursor.Col - startCol
+
+	curVisualPos := 0
+	for i, r := range runes {
+		if i == cursorColInSegment {
+			// Render cursor
+			var cursorChar string
+			if r == '\t' {
+				cursorChar = " "
+			} else {
+				cursorChar = string(r)
+			}
+
+			if m.cursorBlink {
+				sb.WriteString(m.cursorStyle.Render(cursorChar))
+			} else {
+				sb.WriteString(m.selectedStyle.Render(cursorChar))
+			}
+
+			if r == '\t' {
+				spaces := tabWidth - 1 - (curVisualPos % tabWidth)
+				if spaces > 0 {
+					sb.WriteString(m.selectedStyle.Render(strings.Repeat(" ", spaces)))
+				}
+				curVisualPos += tabWidth - (curVisualPos % tabWidth)
+			} else {
+				curVisualPos += runeWidth(r)
+			}
+		} else if i >= segSelStart && i < segSelEnd {
+			if r == '\t' {
+				spaces := tabWidth - (curVisualPos % tabWidth)
+				sb.WriteString(m.selectedStyle.Render(strings.Repeat(" ", spaces)))
+				curVisualPos += spaces
+			} else {
+				sb.WriteString(m.selectedStyle.Render(string(r)))
+				curVisualPos += runeWidth(r)
+			}
+		} else {
+			if r == '\t' {
+				spaces := tabWidth - (curVisualPos % tabWidth)
+				sb.WriteString(strings.Repeat(" ", spaces))
+				curVisualPos += spaces
+			} else {
+				sb.WriteRune(r)
+				curVisualPos += runeWidth(r)
+			}
+		}
+	}
+
+	return sb.String()
+}
+
 func (m *editorModel) renderLine(line string, rowIdx int, inVisualSelection bool, selStart, selEnd Cursor) string {
 	displayLine := renderLineWithTabs(line)
 
@@ -143,14 +597,15 @@ func (m *editorModel) renderLine(line string, rowIdx int, inVisualSelection bool
 	}
 
 	if rowIdx == m.cursor.Row {
-		if len(line) == 0 {
+		lineRuneLen := runeLen(line)
+		if lineRuneLen == 0 {
 			if m.cursor.Col == 0 {
 				return m.renderCursor(" ")
 			}
 			return ""
 		}
 
-		if m.cursor.Col >= len(line) {
+		if m.cursor.Col >= lineRuneLen {
 			return highlightedLine + m.renderCursor(" ")
 		}
 
@@ -188,7 +643,7 @@ func (m *editorModel) renderCursor(char string) string {
 }
 
 func (m *editorModel) renderLineNumber(lineNum int, rowIdx int) string {
-	if rowIdx >= m.buffer.lineCount() {
+	if rowIdx < 0 || rowIdx >= m.buffer.lineCount() {
 		return m.lineNumberStyle.Render("    ")
 	}
 
@@ -214,26 +669,24 @@ func abs(n int) int {
 func (m *editorModel) renderRegularCursorLine(line string) string {
 	var sb strings.Builder
 	visualCol := 0
+	runes := []rune(line)
 
 	// Process characters up to the cursor position
-	for i, r := range line {
-		if i >= m.cursor.Col {
-			break
-		}
-
+	for i := 0; i < m.cursor.Col && i < len(runes); i++ {
+		r := runes[i]
 		if r == '\t' {
 			spaces := tabWidth - (visualCol % tabWidth)
 			sb.WriteString(strings.Repeat(" ", spaces))
 			visualCol += spaces
 		} else {
 			sb.WriteRune(r)
-			visualCol++
+			visualCol += runeWidth(r)
 		}
 	}
 
 	// Handle cursor character
-	if m.cursor.Col < len(line) {
-		cursorRune, _ := utf8.DecodeRuneInString(line[m.cursor.Col:])
+	if m.cursor.Col < len(runes) {
+		cursorRune := runes[m.cursor.Col]
 		if cursorRune == '\t' {
 			// For tab, just highlight the first space
 			sb.WriteString(m.renderCursor(" "))
@@ -246,7 +699,7 @@ func (m *editorModel) renderRegularCursorLine(line string) string {
 			visualCol += tabWidth - (visualCol % tabWidth)
 		} else {
 			sb.WriteString(m.renderCursor(string(cursorRune)))
-			visualCol++
+			visualCol += runeWidth(cursorRune)
 		}
 	} else {
 		// Cursor at end of line
@@ -255,16 +708,15 @@ func (m *editorModel) renderRegularCursorLine(line string) string {
 	}
 
 	// Process remaining characters after cursor
-	if m.cursor.Col < len(line)-1 {
-		for _, r := range line[m.cursor.Col+1:] {
-			if r == '\t' {
-				spaces := tabWidth - (visualCol % tabWidth)
-				sb.WriteString(strings.Repeat(" ", spaces))
-				visualCol += spaces
-			} else {
-				sb.WriteRune(r)
-				visualCol++
-			}
+	for i := m.cursor.Col + 1; i < len(runes); i++ {
+		r := runes[i]
+		if r == '\t' {
+			spaces := tabWidth - (visualCol % tabWidth)
+			sb.WriteString(strings.Repeat(" ", spaces))
+			visualCol += spaces
+		} else {
+			sb.WriteRune(r)
+			visualCol += runeWidth(r)
 		}
 	}
 
@@ -276,8 +728,10 @@ func (m *editorModel) renderSyntaxHighlightedCursorLine(highlightedLine, plainLi
 	// 1. Render the plain line with proper tab expansion
 	// 2. Apply cursor highlighting at the correct position
 
+	plainRunes := []rune(plainLine)
+
 	// If the cursor is at the end, just append it
-	if m.cursor.Col >= len(plainLine) {
+	if m.cursor.Col >= len(plainRunes) {
 		return highlightedLine + m.renderCursor(" ")
 	}
 
@@ -286,18 +740,18 @@ func (m *editorModel) renderSyntaxHighlightedCursorLine(highlightedLine, plainLi
 
 	// Get the character at the cursor position
 	var cursorChar string
-	if m.cursor.Col < len(plainLine) {
-		if plainLine[m.cursor.Col] == '\t' {
+	if m.cursor.Col < len(plainRunes) {
+		if plainRunes[m.cursor.Col] == '\t' {
 			cursorChar = " " // Show first space of tab
 		} else {
-			cursorChar = string(plainLine[m.cursor.Col])
+			cursorChar = string(plainRunes[m.cursor.Col])
 		}
 	} else {
 		cursorChar = " "
 	}
 
 	// If we're dealing with a tab at cursor position, we need special handling
-	if m.cursor.Col < len(plainLine) && plainLine[m.cursor.Col] == '\t' {
+	if m.cursor.Col < len(plainRunes) && plainRunes[m.cursor.Col] == '\t' {
 		return m.renderRegularCursorLine(plainLine)
 	}
 
@@ -306,10 +760,16 @@ func (m *editorModel) renderSyntaxHighlightedCursorLine(highlightedLine, plainLi
 	ansiMatches := ansiRegex.FindAllStringIndex(highlightedLine, -1)
 
 	// Match the visual position in the highlighted line
+	// We need to iterate by runes, not bytes, to correctly handle multi-byte UTF-8
+	// visibleIdx tracks the visual (screen cell) position, accounting for wide characters
 	visibleIdx := 0
-	cursorHighlightPos := -1
+	cursorHighlightBytePos := -1
+	cursorRuneWidth := 1
 
-	for i := 0; i < len(highlightedLine); {
+	highlightedBytes := []byte(highlightedLine)
+	i := 0
+	for i < len(highlightedBytes) {
+		// Check if we're at an ANSI escape sequence
 		isAnsi := false
 		for _, match := range ansiMatches {
 			if match[0] == i {
@@ -324,31 +784,37 @@ func (m *editorModel) renderSyntaxHighlightedCursorLine(highlightedLine, plainLi
 		}
 
 		if visibleIdx == visualCursorPos {
-			cursorHighlightPos = i
+			cursorHighlightBytePos = i
+			// Decode the rune at this position to know how many bytes to skip
+			r, size := decodeRuneAt(highlightedLine, i)
+			cursorRuneWidth = size
+			_ = r // We already have cursorChar from the plain line
 			break
 		}
 
-		visibleIdx++
-		i++
+		// Decode the rune at this position to advance correctly
+		r, size := decodeRuneAt(highlightedLine, i)
+		visibleIdx += runeWidth(r) // Increment by visual width, not by 1
+		i += size
 	}
 
 	// If we couldn't find the cursor position in the highlighted output,
 	// fall back to regular cursor line rendering
-	if cursorHighlightPos == -1 {
+	if cursorHighlightBytePos == -1 {
 		return m.renderRegularCursorLine(plainLine)
 	}
 
 	// Extract ANSI codes that should be active before the cursor
 	var ansiBeforeCursor string
 	for _, match := range ansiMatches {
-		if match[0] < cursorHighlightPos {
+		if match[0] < cursorHighlightBytePos {
 			ansiBeforeCursor += highlightedLine[match[0]:match[1]]
 		}
 	}
 
 	// Build the final output with the cursor properly highlighted
 	var sb strings.Builder
-	sb.WriteString(highlightedLine[:cursorHighlightPos])
+	sb.WriteString(highlightedLine[:cursorHighlightBytePos])
 	sb.WriteString("\x1b[0m") // Reset all ANSI formatting
 
 	sb.WriteString(m.renderCursor(cursorChar))
@@ -356,9 +822,8 @@ func (m *editorModel) renderSyntaxHighlightedCursorLine(highlightedLine, plainLi
 	// Restore ANSI formatting for text after the cursor
 	sb.WriteString(ansiBeforeCursor)
 
-	if cursorHighlightPos+1 < len(highlightedLine) {
-		afterCursorStart := cursorHighlightPos + 1
-
+	afterCursorStart := cursorHighlightBytePos + cursorRuneWidth
+	if afterCursorStart < len(highlightedLine) {
 		// Skip any ANSI sequences immediately after the cursor
 		for _, match := range ansiMatches {
 			if afterCursorStart >= match[0] && afterCursorStart < match[1] {
@@ -376,13 +841,13 @@ func (m *editorModel) renderSyntaxHighlightedCursorLine(highlightedLine, plainLi
 func (m *editorModel) renderLineWithCursorInVisualSelection(line string, rowIdx int, selStart, selEnd Cursor) string {
 	var sb strings.Builder
 
-	// Get selection boundaries in buffer coordinates
+	// Get selection boundaries in buffer coordinates (rune indices)
 	selBegin := 0
 	if rowIdx == selStart.Row {
 		selBegin = selStart.Col
 	}
 
-	selEndCol := len(line)
+	selEndCol := runeLen(line)
 	if rowIdx == selEnd.Row {
 		selEndCol = selEnd.Col + 1
 	}
@@ -407,41 +872,22 @@ func (m *editorModel) renderLineWithCursorInVisualSelection(line string, rowIdx 
 	// Extract ANSI escape sequences in the highlighted text
 	ansiMatches := ansiRegex.FindAllStringIndex(highlightedLine, -1)
 
-	// Calculate visual positions and create a mapping from visual position to highlighted text index
-	visToHighlightIndex := make(map[int]int)
-	visibleIdx := 0
-
-	for i := 0; i < len(highlightedLine); {
-		isAnsi := false
-		for _, match := range ansiMatches {
-			if match[0] == i {
-				i = match[1]
-				isAnsi = true
-				break
-			}
-		}
-
-		if isAnsi {
-			continue
-		}
-
-		visToHighlightIndex[visibleIdx] = i
-		visibleIdx++
-		i++
-	}
-
 	// Convert buffer positions to visual positions
 	visSelBegin := bufferToVisualPosition(line, selBegin)
 	visSelEnd := bufferToVisualPosition(line, selEndCol)
 	visCursorPos := bufferToVisualPosition(line, m.cursor.Col)
 
 	// Now render with proper selection and cursor highlighting
+	// We need to iterate by runes, not bytes, to correctly handle multi-byte UTF-8
+	// visPos tracks the visual (screen cell) position, accounting for wide characters
 	visPos := 0
 	inSelection := false
 	ansiStyling := "\x1b[0m" // Start with reset
 
 	// Process highlighting while preserving ANSI codes
-	for i := 0; i < len(highlightedLine); {
+	highlightedBytes := []byte(highlightedLine)
+	i := 0
+	for i < len(highlightedBytes) {
 		// Check if we're at an ANSI sequence
 		isAnsi := false
 		for _, match := range ansiMatches {
@@ -466,8 +912,10 @@ func (m *editorModel) renderLineWithCursorInVisualSelection(line string, rowIdx 
 			inSelection = false
 		}
 
-		// Get current character
-		char := string(highlightedLine[i])
+		// Decode the rune at this position
+		r, size := decodeRuneAt(highlightedLine, i)
+		char := string(r)
+		charWidth := runeWidth(r)
 
 		// Handle cursor character with priority
 		if visPos == visCursorPos {
@@ -491,8 +939,8 @@ func (m *editorModel) renderLineWithCursorInVisualSelection(line string, rowIdx 
 			sb.WriteString(char)
 		}
 
-		visPos++
-		i++
+		visPos += charWidth // Increment by visual width, not by 1
+		i += size           // Advance by the rune's byte width
 
 		// Restore ANSI styling for next character
 		if !inSelection && visPos != visCursorPos {
@@ -505,23 +953,25 @@ func (m *editorModel) renderLineWithCursorInVisualSelection(line string, rowIdx 
 
 // renderLineWithCursorInVisualSelectionPlain handles rendering a line with a cursor in visual selection
 // when no syntax highlighting is applied.
+// All column indices (selStart.Col, selEnd.Col, m.cursor.Col) are rune indices.
 func (m *editorModel) renderLineWithCursorInVisualSelectionPlain(line string, rowIdx int, selStart, selEnd Cursor) string {
 	var sb strings.Builder
+	runes := []rune(line)
 
-	// Get selection boundaries in buffer coordinates
+	// Get selection boundaries in buffer coordinates (rune indices)
 	selBegin := 0
 	if rowIdx == selStart.Row {
 		selBegin = selStart.Col
 	}
 
-	selEndCol := len(line)
+	selEndCol := len(runes)
 	if rowIdx == selEnd.Row {
 		selEndCol = selEnd.Col + 1
 	}
 
 	// Process the line with proper tab rendering
 	curVisualPos := 0
-	for i, r := range line {
+	for i, r := range runes {
 		// Handle character before selection start
 		if i < selBegin {
 			if r == '\t' {
@@ -530,7 +980,7 @@ func (m *editorModel) renderLineWithCursorInVisualSelectionPlain(line string, ro
 				curVisualPos += spaces
 			} else {
 				sb.WriteRune(r)
-				curVisualPos++
+				curVisualPos += runeWidth(r)
 			}
 			continue
 		}
@@ -559,7 +1009,7 @@ func (m *editorModel) renderLineWithCursorInVisualSelectionPlain(line string, ro
 				}
 				curVisualPos += tabWidth - (curVisualPos % tabWidth)
 			} else {
-				curVisualPos++
+				curVisualPos += runeWidth(r)
 			}
 			continue
 		}
@@ -572,7 +1022,7 @@ func (m *editorModel) renderLineWithCursorInVisualSelectionPlain(line string, ro
 				curVisualPos += spaces
 			} else {
 				sb.WriteString(m.selectedStyle.Render(string(r)))
-				curVisualPos++
+				curVisualPos += runeWidth(r)
 			}
 			continue
 		}
@@ -584,7 +1034,7 @@ func (m *editorModel) renderLineWithCursorInVisualSelectionPlain(line string, ro
 			curVisualPos += spaces
 		} else {
 			sb.WriteRune(r)
-			curVisualPos++
+			curVisualPos += runeWidth(r)
 		}
 	}
 
@@ -594,13 +1044,13 @@ func (m *editorModel) renderLineWithCursorInVisualSelectionPlain(line string, ro
 func (m *editorModel) renderLineInVisualSelection(line string, rowIdx int, selStart, selEnd Cursor) string {
 	var sb strings.Builder
 
-	// Get selection boundaries in buffer coordinates
+	// Get selection boundaries in buffer coordinates (rune indices)
 	selBegin := 0
 	if rowIdx == selStart.Row {
 		selBegin = selStart.Col
 	}
 
-	selEndCol := len(line)
+	selEndCol := runeLen(line)
 	if rowIdx == selEnd.Row {
 		selEndCol = selEnd.Col + 1
 	}
@@ -625,40 +1075,21 @@ func (m *editorModel) renderLineInVisualSelection(line string, rowIdx int, selSt
 	// Extract ANSI escape sequences in the highlighted text
 	ansiMatches := ansiRegex.FindAllStringIndex(highlightedLine, -1)
 
-	// Calculate visual positions and create a mapping from visual position to highlighted text index
-	visToHighlightIndex := make(map[int]int)
-	visibleIdx := 0
-
-	for i := 0; i < len(highlightedLine); {
-		isAnsi := false
-		for _, match := range ansiMatches {
-			if match[0] == i {
-				i = match[1]
-				isAnsi = true
-				break
-			}
-		}
-
-		if isAnsi {
-			continue
-		}
-
-		visToHighlightIndex[visibleIdx] = i
-		visibleIdx++
-		i++
-	}
-
 	// Convert buffer positions to visual positions
 	visSelBegin := bufferToVisualPosition(line, selBegin)
 	visSelEnd := bufferToVisualPosition(line, selEndCol)
 
 	// Now render with proper selection highlighting
+	// We need to iterate by runes, not bytes, to correctly handle multi-byte UTF-8
+	// visPos tracks the visual (screen cell) position, accounting for wide characters
 	visPos := 0
 	inSelection := false
 	ansiStyling := "\x1b[0m" // Start with reset
 
 	// Process highlighting while preserving ANSI codes
-	for i := 0; i < len(highlightedLine); {
+	highlightedBytes := []byte(highlightedLine)
+	i := 0
+	for i < len(highlightedBytes) {
 		// Check if we're at an ANSI sequence
 		isAnsi := false
 		for _, match := range ansiMatches {
@@ -683,8 +1114,9 @@ func (m *editorModel) renderLineInVisualSelection(line string, rowIdx int, selSt
 			inSelection = false
 		}
 
-		// Get current character
-		char := string(highlightedLine[i])
+		// Decode the rune at this position
+		r, size := decodeRuneAt(highlightedLine, i)
+		char := string(r)
 
 		if inSelection {
 			// In selection
@@ -697,8 +1129,8 @@ func (m *editorModel) renderLineInVisualSelection(line string, rowIdx int, selSt
 			sb.WriteString(char)
 		}
 
-		visPos++
-		i++
+		visPos += runeWidth(r) // Increment by visual width, not by 1
+		i += size              // Advance by the rune's byte width
 
 		// Restore ANSI styling for next character
 		if !inSelection {
@@ -711,23 +1143,25 @@ func (m *editorModel) renderLineInVisualSelection(line string, rowIdx int, selSt
 
 // renderLineInVisualSelectionPlain handles rendering a line in visual selection
 // when no syntax highlighting is applied.
+// All column indices (selStart.Col, selEnd.Col) are rune indices.
 func (m *editorModel) renderLineInVisualSelectionPlain(line string, rowIdx int, selStart, selEnd Cursor) string {
 	var sb strings.Builder
+	runes := []rune(line)
 
-	// Get selection boundaries in buffer coordinates
+	// Get selection boundaries in buffer coordinates (rune indices)
 	selBegin := 0
 	if rowIdx == selStart.Row {
 		selBegin = selStart.Col
 	}
 
-	selEndCol := len(line)
+	selEndCol := len(runes)
 	if rowIdx == selEnd.Row {
 		selEndCol = selEnd.Col + 1
 	}
 
 	// Process the line with proper tab rendering
 	curVisualPos := 0
-	for i, r := range line {
+	for i, r := range runes {
 		// Handle character before selection start
 		if i < selBegin {
 			if r == '\t' {
@@ -736,7 +1170,7 @@ func (m *editorModel) renderLineInVisualSelectionPlain(line string, rowIdx int, 
 				curVisualPos += spaces
 			} else {
 				sb.WriteRune(r)
-				curVisualPos++
+				curVisualPos += runeWidth(r)
 			}
 			continue
 		}
@@ -749,7 +1183,7 @@ func (m *editorModel) renderLineInVisualSelectionPlain(line string, rowIdx int, 
 				curVisualPos += spaces
 			} else {
 				sb.WriteString(m.selectedStyle.Render(string(r)))
-				curVisualPos++
+				curVisualPos += runeWidth(r)
 			}
 			continue
 		}
@@ -761,7 +1195,7 @@ func (m *editorModel) renderLineInVisualSelectionPlain(line string, rowIdx int, 
 			curVisualPos += spaces
 		} else {
 			sb.WriteRune(r)
-			curVisualPos++
+			curVisualPos += runeWidth(r)
 		}
 	}
 
@@ -845,18 +1279,19 @@ func (m *editorModel) getYankHighlightBounds(rowIdx int) (int, int) {
 func (m *editorModel) renderLineWithYankHighlight(line string, rowIdx int) string {
 	var sb strings.Builder
 	highlightStyle := lipgloss.NewStyle().Background(lipgloss.Color("7"))
+	runes := []rune(line)
 
 	start, end := m.getYankHighlightBounds(rowIdx)
 	if start < 0 || end < 0 {
 		return renderLineWithTabs(line)
 	}
 
-	start = max(0, min(start, len(line)))
-	end = max(0, min(end, len(line)))
+	start = max(0, min(start, len(runes)))
+	end = max(0, min(end, len(runes)))
 
 	// Process the line with proper tab rendering
 	curVisualPos := 0
-	for i, r := range line {
+	for i, r := range runes {
 		// Handle character before highlight start
 		if i < start {
 			if r == '\t' {
@@ -865,7 +1300,7 @@ func (m *editorModel) renderLineWithYankHighlight(line string, rowIdx int) strin
 				curVisualPos += spaces
 			} else {
 				sb.WriteRune(r)
-				curVisualPos++
+				curVisualPos += runeWidth(r)
 			}
 			continue
 		}
@@ -894,7 +1329,7 @@ func (m *editorModel) renderLineWithYankHighlight(line string, rowIdx int) strin
 				}
 				curVisualPos += tabWidth - (curVisualPos % tabWidth)
 			} else {
-				curVisualPos++
+				curVisualPos += runeWidth(r)
 			}
 			continue
 		}
@@ -907,7 +1342,7 @@ func (m *editorModel) renderLineWithYankHighlight(line string, rowIdx int) strin
 				curVisualPos += spaces
 			} else {
 				sb.WriteString(highlightStyle.Render(string(r)))
-				curVisualPos++
+				curVisualPos += runeWidth(r)
 			}
 			continue
 		}
@@ -919,7 +1354,7 @@ func (m *editorModel) renderLineWithYankHighlight(line string, rowIdx int) strin
 			curVisualPos += spaces
 		} else {
 			sb.WriteRune(r)
-			curVisualPos++
+			curVisualPos += runeWidth(r)
 		}
 	}
 

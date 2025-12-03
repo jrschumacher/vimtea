@@ -20,16 +20,47 @@ func newCursor(row, col int) Cursor {
 // ensureCursorVisible scrolls the viewport to make sure the cursor is visible
 // This is called whenever the cursor moves or the window is resized
 func (m *editorModel) ensureCursorVisible() {
-	// If cursor is above the viewport, scroll up
-	if m.cursor.Row < m.viewport.YOffset {
-		m.viewport.YOffset = m.cursor.Row
-	} else if m.cursor.Row >= m.viewport.YOffset+m.height {
-		// If cursor is below the viewport, scroll down
-		m.viewport.YOffset = m.cursor.Row - m.height + 1
+	// Ensure cursor is within valid bounds first
+	m.adjustCursorPosition()
+
+	if m.wordWrap && len(m.wrapMap) > 0 {
+		// Word wrap mode: use screen rows
+		m.ensureCursorVisibleWrapped()
+	} else {
+		// Non-wrap mode: use buffer rows directly
+		if m.cursor.Row < m.viewport.YOffset {
+			m.viewport.YOffset = m.cursor.Row
+		} else if m.cursor.Row >= m.viewport.YOffset+m.height {
+			m.viewport.YOffset = m.cursor.Row - m.height + 1
+		}
+	}
+}
+
+// ensureCursorVisibleWrapped handles viewport scrolling when word wrap is enabled.
+// The viewport.YOffset represents screen rows, not buffer rows.
+func (m *editorModel) ensureCursorVisibleWrapped() {
+	// Convert cursor buffer position to screen position
+	screenPos := bufferToScreen(
+		BufferPos{Row: m.cursor.Row, Col: m.cursor.Col},
+		m.wrapMap,
+		m.buffer,
+		tabWidth,
+	)
+
+	// Scroll up if cursor is above viewport
+	if screenPos.Row < m.viewport.YOffset {
+		m.viewport.YOffset = screenPos.Row
 	}
 
-	// Ensure cursor is within valid bounds
-	m.adjustCursorPosition()
+	// Scroll down if cursor is below viewport
+	if screenPos.Row >= m.viewport.YOffset+m.height {
+		m.viewport.YOffset = screenPos.Row - m.height + 1
+	}
+
+	// Ensure offset is not negative
+	if m.viewport.YOffset < 0 {
+		m.viewport.YOffset = 0
+	}
 }
 
 // adjustCursorPosition ensures the cursor stays within valid bounds

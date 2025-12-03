@@ -547,7 +547,8 @@ func TestVisualLength_MultipleTabs(t *testing.T) {
 	}
 }
 
-// TestVisualLength_Unicode verifies multi-byte characters (each rune counts as 1)
+// TestVisualLength_Unicode verifies multi-byte characters with proper terminal widths
+// Wide characters (CJK, emojis) are 2 cells wide in terminals
 func TestVisualLength_Unicode(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -556,13 +557,13 @@ func TestVisualLength_Unicode(t *testing.T) {
 		expected int
 	}{
 		{"ASCII only", "hello", 0, 5},
-		{"Single emoji", "😀", 0, 1},
-		{"Multiple emoji", "😀😁😂", 0, 3},
-		{"Mixed ASCII and emoji", "hello😀world", 0, 11},
-		{"Chinese characters", "你好世界", 0, 4},
-		{"Mixed with tab", "😀\t", 0, 4}, // emoji at col 0 (1 char), tab from col 1 to col 4 = 1 + 3 = 4
-		{"Unicode from column 2", "😀😁", 2, 2},         // 2 emoji = 2 runes
-		{"Tab after unicode", "你\t", 0, 1 + 3},        // char at 0, tab from 1 to 4 = 1 + 3 = 4
+		{"Single emoji", "😀", 0, 2},                     // emoji = 2 cells
+		{"Multiple emoji", "😀😁😂", 0, 6},               // 3 emoji × 2 = 6 cells
+		{"Mixed ASCII and emoji", "hello😀world", 0, 12}, // 5 + 2 + 5 = 12 cells
+		{"Chinese characters", "你好世界", 0, 8},         // 4 chars × 2 = 8 cells
+		{"Mixed with tab", "😀\t", 0, 4},                 // emoji width 2 at col 0, tab from col 2 to col 4 = 2 + 2 = 4
+		{"Unicode from column 2", "😀😁", 2, 4},          // 2 emoji × 2 = 4 cells
+		{"Tab after unicode", "你\t", 0, 2 + 2},          // char width 2 at 0, tab from 2 to 4 = 2 + 2 = 4
 	}
 
 	for _, tt := range tests {

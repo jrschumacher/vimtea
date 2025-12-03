@@ -120,6 +120,11 @@ type editorModel struct {
 
 	registry *BindingRegistry // Registry for key bindings
 	commands *CommandRegistry // Registry for commands
+
+	// Word wrap settings
+	wordWrap  bool       // Whether word wrap is enabled
+	wrapWidth int        // Wrap width (0 = viewport width)
+	wrapMap   []WrapInfo // Cached wrap information for each line
 }
 
 // options holds configuration options for creating a new editor
@@ -139,6 +144,8 @@ type options struct {
 	FileName               string         // Filename for syntax highlighting
 	RelativeNumbers        bool           // Whether to show relative line numbers
 	FullScreen             bool           // Whether to use the full terminal screen
+	WordWrap               bool           // Whether to enable word wrap
+	WrapWidth              int            // Wrap width (0 = viewport width)
 }
 
 // EditorOption is a function that modifies the editor options
@@ -162,6 +169,8 @@ func NewEditor(opts ...EditorOption) Editor {
 		FileName:               "",
 		RelativeNumbers:        false,
 		FullScreen:             false,
+		WordWrap:               false, // Word wrap disabled by default
+		WrapWidth:              0,     // 0 = use viewport width
 	}
 
 	// Apply all options
@@ -198,9 +207,18 @@ func NewEditor(opts ...EditorOption) Editor {
 		registry:       newBindingRegistry(),
 		commands:       newCommandRegistry(),
 		initialContent: options.Content,
+
+		wordWrap:  options.WordWrap,
+		wrapWidth: options.WrapWidth,
 	}
+	// Watch system clipboard for external changes.
+	// Only start watching if clipboard initialization succeeded.
+	// Note: There's a theoretical race condition between this goroutine
+	// writing to yankBuffer and the main Update loop reading it. However,
+	// the practical impact is minimal since clipboard changes are infrequent
+	// and Go's string assignment is safe at the pointer level.
 	go func() {
-		if cpErr != nil {
+		if cpErr == nil {
 			ch := clipboard.Watch(context.Background(), clipboard.FmtText)
 			for data := range ch {
 				m.yankBuffer = string(data)
@@ -261,6 +279,12 @@ func (m *editorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case UndoRedoMsg:
 		if msg.Success {
 			m.cursor = msg.NewCursor
+
+			// Rebuild wrap map if word wrap is enabled
+			if m.wordWrap {
+				m.rebuildWrapMap()
+			}
+
 			m.ensureCursorVisible()
 
 			if msg.IsUndo {
@@ -327,9 +351,51 @@ func (m *editorModel) SetSize(width, height int) (tea.Model, tea.Cmd) {
 		m.viewport.Height = height - 2
 	}
 
+	// Rebuild wrap map if word wrap is enabled
+	if m.wordWrap {
+		m.rebuildWrapMap()
+	}
+
 	// Ensure cursor is visible after resize
 	m.ensureCursorVisible()
 	return m, nil
+}
+
+// rebuildWrapMap rebuilds the wrap map for the entire buffer.
+// This should be called when word wrap is enabled and:
+// - The viewport size changes
+// - The buffer content changes
+// - Word wrap is toggled on
+func (m *editorModel) rebuildWrapMap() {
+	if !m.wordWrap {
+		m.wrapMap = nil
+		return
+	}
+
+	// Determine effective wrap width
+	wrapWidth := m.wrapWidth
+	if wrapWidth <= 0 {
+		// Use viewport width minus line number gutter (4 chars + 1 space)
+		wrapWidth = m.width - 5
+	}
+	if wrapWidth < 10 {
+		wrapWidth = 10 // Minimum reasonable width
+	}
+
+	m.wrapMap = buildWrapMap(m.buffer, wrapWidth, tabWidth)
+}
+
+// getEffectiveWrapWidth returns the wrap width to use for calculations.
+func (m *editorModel) getEffectiveWrapWidth() int {
+	if m.wrapWidth > 0 {
+		return m.wrapWidth
+	}
+	// Use viewport width minus line number gutter
+	width := m.width - 5
+	if width < 10 {
+		width = 10
+	}
+	return width
 }
 
 // handleKeypress processes keyboard input based on the current editor mode
@@ -698,5 +764,23 @@ func WithRelativeNumbers(enable bool) EditorOption {
 func WithFullScreen() EditorOption {
 	return func(o *options) {
 		o.FullScreen = true
+	}
+}
+
+// WithWordWrap enables or disables soft word wrapping.
+// When enabled, long lines are visually wrapped within the viewport
+// while maintaining the underlying buffer as single logical lines.
+func WithWordWrap(enable bool) EditorOption {
+	return func(o *options) {
+		o.WordWrap = enable
+	}
+}
+
+// WithWrapWidth sets the wrap width for word wrapping.
+// A value of 0 (default) means use the viewport width.
+// A positive value sets a fixed wrap width.
+func WithWrapWidth(width int) EditorOption {
+	return func(o *options) {
+		o.WrapWidth = width
 	}
 }

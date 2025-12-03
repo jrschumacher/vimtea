@@ -106,7 +106,8 @@ func (b *buffer) lineLength(idx int) int {
 	if idx < 0 || idx >= len(b.lines) {
 		return 0
 	}
-	return len(b.lines[idx])
+	// Return rune count, not byte count, for proper Unicode support
+	return runeLen(b.lines[idx])
 }
 
 // visualLineLength returns the visual length of the line, counting tabs as tabWidth spaces
@@ -175,28 +176,33 @@ func (b *buffer) clear() {
 
 // insertAt inserts text at the specified position
 // Handles both single line and multiline inserts
+// col is a rune index, not a byte index
 func (b *buffer) insertAt(row, col int, text string) {
 	if row < 0 || row >= len(b.lines) {
 		return
 	}
 
 	line := b.lines[row]
-	if col < 0 || col > len(line) {
+	lineRuneLen := runeLen(line)
+	if col < 0 || col > lineRuneLen {
 		return
 	}
+
+	// Convert rune index to byte index for string slicing
+	byteCol := runeToByteIndex(line, col)
 
 	lines := strings.Split(text, "\n")
 	if len(lines) == 1 {
 		// Simple case: inserting text within a single line
-		b.lines[row] = line[:col] + text + line[col:]
+		b.lines[row] = line[:byteCol] + text + line[byteCol:]
 	} else {
 		// Complex case: inserting multiple lines
 		// This splits the current line at the insertion point
 
 		// First line gets content before col + first line of new text
-		firstLineText := line[:col] + lines[0]
+		firstLineText := line[:byteCol] + lines[0]
 		// Last line gets last line of new text + content after col
-		lastLineText := lines[len(lines)-1] + line[col:]
+		lastLineText := lines[len(lines)-1] + line[byteCol:]
 
 		// Replace current line with first line of result
 		b.lines[row] = firstLineText
@@ -348,6 +354,7 @@ func (b *buffer) canRedo() bool {
 
 // getRange returns the text between two cursor positions
 // Ensures that start is before end
+// Cursor.Col values are rune indices, not byte indices
 func (b *buffer) getRange(start, end Cursor) string {
 	// Ensure start is before end
 	if start.Row > end.Row || (start.Row == end.Row && start.Col > end.Col) {
@@ -357,8 +364,10 @@ func (b *buffer) getRange(start, end Cursor) string {
 	// Handle single line case
 	if start.Row == end.Row {
 		line := b.Line(start.Row)
-		endCol := min(end.Col+1, len(line))
-		return line[start.Col:endCol]
+		lineRuneLen := runeLen(line)
+		endCol := min(end.Col+1, lineRuneLen)
+		// Use runeSubstring for proper Unicode handling
+		return runeSubstring(line, start.Col, endCol)
 	}
 
 	// Handle multi-line case
@@ -366,7 +375,8 @@ func (b *buffer) getRange(start, end Cursor) string {
 
 	// First line (from start column to end of line)
 	firstLine := b.Line(start.Row)
-	result.WriteString(firstLine[start.Col:])
+	firstLineRuneLen := runeLen(firstLine)
+	result.WriteString(runeSubstring(firstLine, start.Col, firstLineRuneLen))
 	result.WriteString("\n")
 
 	// Middle lines (full lines)
@@ -377,8 +387,9 @@ func (b *buffer) getRange(start, end Cursor) string {
 
 	// Last line (from beginning to end column)
 	lastLine := b.Line(end.Row)
-	endCol := min(end.Col+1, len(lastLine))
-	result.WriteString(lastLine[:endCol])
+	lastLineRuneLen := runeLen(lastLine)
+	endCol := min(end.Col+1, lastLineRuneLen)
+	result.WriteString(runeSubstring(lastLine, 0, endCol))
 
 	return result.String()
 }
@@ -398,6 +409,7 @@ func (b *buffer) joinLines(row, nextRow int) {
 
 // deleteRange removes the text between start and end positions and returns the deleted text
 // This is the core function for text deletion operations
+// Cursor.Col values are rune indices, not byte indices
 func (b *buffer) deleteRange(start, end Cursor) string {
 	// Ensure start is before end
 	if start.Row > end.Row || (start.Row == end.Row && start.Col > end.Col) {
@@ -410,8 +422,11 @@ func (b *buffer) deleteRange(start, end Cursor) string {
 	// Handle single line case
 	if start.Row == end.Row {
 		line := b.Line(start.Row)
-		endCol := min(end.Col+1, len(line))
-		b.setLine(start.Row, line[:start.Col]+line[endCol:])
+		lineRuneLen := runeLen(line)
+		endCol := min(end.Col+1, lineRuneLen)
+		// Use runeSubstring for proper Unicode handling
+		newLine := runeSubstring(line, 0, start.Col) + runeSubstring(line, endCol, lineRuneLen)
+		b.setLine(start.Row, newLine)
 		return deletedText
 	}
 
@@ -424,10 +439,13 @@ func (b *buffer) deleteRange(start, end Cursor) string {
 	// Handle multi-line case
 	firstLine := b.Line(start.Row)
 	lastLine := b.Line(end.Row)
-	endCol := min(end.Col+1, len(lastLine))
+	lastLineRuneLen := runeLen(lastLine)
+	endCol := min(end.Col+1, lastLineRuneLen)
 
 	// Join the start of first line with the end of last line
-	b.setLine(start.Row, firstLine[:start.Col]+lastLine[endCol:])
+	// Use runeSubstring for proper Unicode handling
+	newLine := runeSubstring(firstLine, 0, start.Col) + runeSubstring(lastLine, endCol, lastLineRuneLen)
+	b.setLine(start.Row, newLine)
 
 	// Remove all lines in between
 	for range end.Row - start.Row {

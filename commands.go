@@ -259,9 +259,16 @@ func insertCharacter(model *editorModel, char string) (tea.Model, tea.Cmd) {
 	}
 
 	line := model.buffer.Line(model.cursor.Row)
-	newLine := line[:model.cursor.Col] + char + line[model.cursor.Col:]
+	// Use runeToByteIndex for proper Unicode handling
+	byteCol := runeToByteIndex(line, model.cursor.Col)
+	newLine := line[:byteCol] + char + line[byteCol:]
 	model.buffer.setLine(model.cursor.Row, newLine)
 	model.cursor.Col++
+
+	// Rebuild wrap map if word wrap is enabled
+	if model.wordWrap {
+		model.rebuildWrapMap()
+	}
 
 	return model, nil
 }
@@ -282,6 +289,12 @@ func handleInsertBackspace(model *editorModel) tea.Cmd {
 		model.cursor.Row--
 		model.cursor.Col = prevLineLen
 	}
+
+	// Rebuild wrap map if word wrap is enabled
+	if model.wordWrap {
+		model.rebuildWrapMap()
+	}
+
 	return nil
 }
 
@@ -289,9 +302,17 @@ func handleInsertTab(model *editorModel) tea.Cmd {
 	model.buffer.saveUndoState(model.cursor)
 
 	line := model.buffer.Line(model.cursor.Row)
-	newLine := line[:model.cursor.Col] + "\t" + line[model.cursor.Col:]
+	// Use runeToByteIndex for proper Unicode handling
+	byteCol := runeToByteIndex(line, model.cursor.Col)
+	newLine := line[:byteCol] + "\t" + line[byteCol:]
 	model.buffer.setLine(model.cursor.Row, newLine)
 	model.cursor.Col += 1
+
+	// Rebuild wrap map if word wrap is enabled
+	if model.wordWrap {
+		model.rebuildWrapMap()
+	}
+
 	return nil
 }
 
@@ -299,16 +320,24 @@ func handleInsertEnterKey(m *editorModel) tea.Cmd {
 	m.buffer.saveUndoState(m.cursor)
 
 	currentLine := m.buffer.Line(m.cursor.Row)
+	currentLineRuneLen := runeLen(currentLine)
 	newLine := ""
 
-	if m.cursor.Col < len(currentLine) {
-		newLine = currentLine[m.cursor.Col:]
-		m.buffer.setLine(m.cursor.Row, currentLine[:m.cursor.Col])
+	if m.cursor.Col < currentLineRuneLen {
+		// Use runeSubstring for proper Unicode handling
+		newLine = runeSubstring(currentLine, m.cursor.Col, currentLineRuneLen)
+		m.buffer.setLine(m.cursor.Row, runeSubstring(currentLine, 0, m.cursor.Col))
 	}
 
 	m.buffer.insertLine(m.cursor.Row+1, newLine)
 	m.cursor.Row++
 	m.cursor.Col = 0
+
+	// Rebuild wrap map if word wrap is enabled
+	if m.wordWrap {
+		m.rebuildWrapMap()
+	}
+
 	m.ensureCursorVisible()
 	return nil
 }
@@ -324,25 +353,132 @@ func moveCursorLeft(model *editorModel) tea.Cmd {
 }
 
 func moveCursorDown(model *editorModel) tea.Cmd {
-	withCountPrefix(model, func() {
-		if model.cursor.Row < model.buffer.lineCount()-1 {
-			model.cursor.Row++
-			model.cursor.Col = min(model.desiredCol, model.buffer.lineLength(model.cursor.Row)-1)
-		}
-	})
+	if model.wordWrap && len(model.wrapMap) > 0 {
+		// Word wrap mode: move by screen row
+		withCountPrefix(model, func() {
+			moveCursorDownWrapped(model)
+		})
+	} else {
+		// Non-wrap mode: move by buffer row
+		withCountPrefix(model, func() {
+			if model.cursor.Row < model.buffer.lineCount()-1 {
+				model.cursor.Row++
+				model.cursor.Col = min(model.desiredCol, max(0, model.buffer.lineLength(model.cursor.Row)-1))
+			}
+		})
+	}
 	model.ensureCursorVisible()
 	return nil
 }
 
 func moveCursorUp(model *editorModel) tea.Cmd {
-	withCountPrefix(model, func() {
-		if model.cursor.Row > 0 {
-			model.cursor.Row--
-			model.cursor.Col = min(model.desiredCol, model.buffer.lineLength(model.cursor.Row)-1)
-		}
-	})
+	if model.wordWrap && len(model.wrapMap) > 0 {
+		// Word wrap mode: move by screen row
+		withCountPrefix(model, func() {
+			moveCursorUpWrapped(model)
+		})
+	} else {
+		// Non-wrap mode: move by buffer row
+		withCountPrefix(model, func() {
+			if model.cursor.Row > 0 {
+				model.cursor.Row--
+				model.cursor.Col = min(model.desiredCol, max(0, model.buffer.lineLength(model.cursor.Row)-1))
+			}
+		})
+	}
 	model.ensureCursorVisible()
 	return nil
+}
+
+// moveCursorDownWrapped moves the cursor down one screen row in word wrap mode.
+func moveCursorDownWrapped(model *editorModel) {
+	// Get current screen position
+	screenPos := bufferToScreen(
+		BufferPos{Row: model.cursor.Row, Col: model.cursor.Col},
+		model.wrapMap,
+		model.buffer,
+		tabWidth,
+	)
+
+	// Move down one screen row
+	newScreenRow := screenPos.Row + 1
+	totalLines := totalScreenLines(model.wrapMap)
+
+	if newScreenRow >= totalLines {
+		// Already at the last screen row
+		return
+	}
+
+	// Convert back to buffer position, trying to maintain desired column
+	newBufPos := screenToBuffer(
+		ScreenPos{Row: newScreenRow, Col: model.desiredCol},
+		model.wrapMap,
+		model.buffer,
+		tabWidth,
+	)
+
+	// Update cursor position
+	model.cursor.Row = newBufPos.Row
+	model.cursor.Col = newBufPos.Col
+
+	// Clamp column to valid range
+	lineLen := model.buffer.lineLength(model.cursor.Row)
+	if model.mode == ModeInsert {
+		if model.cursor.Col > lineLen {
+			model.cursor.Col = lineLen
+		}
+	} else {
+		if lineLen == 0 {
+			model.cursor.Col = 0
+		} else if model.cursor.Col >= lineLen {
+			model.cursor.Col = lineLen - 1
+		}
+	}
+}
+
+// moveCursorUpWrapped moves the cursor up one screen row in word wrap mode.
+func moveCursorUpWrapped(model *editorModel) {
+	// Get current screen position
+	screenPos := bufferToScreen(
+		BufferPos{Row: model.cursor.Row, Col: model.cursor.Col},
+		model.wrapMap,
+		model.buffer,
+		tabWidth,
+	)
+
+	// Move up one screen row
+	if screenPos.Row <= 0 {
+		// Already at the first screen row
+		return
+	}
+
+	newScreenRow := screenPos.Row - 1
+
+	// Convert back to buffer position, trying to maintain desired column
+	newBufPos := screenToBuffer(
+		ScreenPos{Row: newScreenRow, Col: model.desiredCol},
+		model.wrapMap,
+		model.buffer,
+		tabWidth,
+	)
+
+	// Update cursor position
+	model.cursor.Row = newBufPos.Row
+	model.cursor.Col = newBufPos.Col
+
+	// Clamp column to valid range
+	lineLen := model.buffer.lineLength(model.cursor.Row)
+	if model.mode == ModeInsert {
+		if model.cursor.Col > lineLen {
+			model.cursor.Col = lineLen
+		}
+	} else {
+		if lineLen == 0 {
+			model.cursor.Col = 0
+		} else if model.cursor.Col >= lineLen {
+			model.cursor.Col = lineLen - 1
+		}
+	}
 }
 
 func moveCursorRight(model *editorModel) tea.Cmd {
@@ -445,9 +581,10 @@ func moveToNextWordStart(model *editorModel) tea.Cmd {
 	}
 
 	line := model.buffer.Line(currRow)
+	runes := []rune(line)
 	startPos := model.cursor.Col + 1
 
-	if startPos >= len(line) {
+	if startPos >= len(runes) {
 		if currRow < model.buffer.lineCount()-1 {
 			model.cursor.Row++
 			model.cursor.Col = 0
@@ -457,15 +594,18 @@ func moveToNextWordStart(model *editorModel) tea.Cmd {
 		return nil
 	}
 
-	for i := startPos; i < len(line); i++ {
-		if (i == 0 || isWordSeparator(line[i-1])) && !isWordSeparator(line[i]) {
+	// Use rune iteration for proper Unicode handling
+	for i := startPos; i < len(runes); i++ {
+		prevIsWordSep := i == 0 || isWordSeparatorRune(runes[i-1])
+		currIsWordSep := isWordSeparatorRune(runes[i])
+		if prevIsWordSep && !currIsWordSep {
 			model.cursor.Col = i
 			model.desiredCol = model.cursor.Col
 			return nil
 		}
 	}
 
-	model.cursor.Col = max(0, len(line)-1)
+	model.cursor.Col = max(0, len(runes)-1)
 	model.desiredCol = model.cursor.Col
 	return nil
 }
@@ -477,6 +617,7 @@ func moveToPrevWordStart(model *editorModel) tea.Cmd {
 	}
 
 	line := model.buffer.Line(currRow)
+	runes := []rune(line)
 	if model.cursor.Col <= 0 {
 		if currRow > 0 {
 			model.cursor.Row--
@@ -488,8 +629,11 @@ func moveToPrevWordStart(model *editorModel) tea.Cmd {
 		return nil
 	}
 
+	// Use rune iteration for proper Unicode handling
 	for i := model.cursor.Col - 1; i >= 0; i-- {
-		if (i == 0 || isWordSeparator(line[i-1])) && !isWordSeparator(line[i]) {
+		prevIsWordSep := i == 0 || isWordSeparatorRune(runes[i-1])
+		currIsWordSep := isWordSeparatorRune(runes[i])
+		if prevIsWordSep && !currIsWordSep {
 			model.cursor.Col = i
 			model.desiredCol = model.cursor.Col
 			return nil
@@ -520,6 +664,11 @@ func deleteCharAtCursor(model *editorModel) tea.Cmd {
 		newLineLen := model.buffer.lineLength(model.cursor.Row)
 		if model.cursor.Col >= newLineLen && newLineLen > 0 {
 			model.cursor.Col = newLineLen - 1
+		}
+
+		// Rebuild wrap map if word wrap is enabled
+		if model.wordWrap {
+			model.rebuildWrapMap()
 		}
 	}
 	return nil
@@ -572,6 +721,11 @@ func deleteLine(model *editorModel) tea.Cmd {
 		model.cursor.Col = max(0, model.buffer.lineLength(model.cursor.Row)-1)
 	}
 
+	// Rebuild wrap map if word wrap is enabled
+	if model.wordWrap {
+		model.rebuildWrapMap()
+	}
+
 	model.ensureCursorVisible()
 	return nil
 }
@@ -595,7 +749,8 @@ func pasteAfter(model *editorModel) tea.Cmd {
 
 	// Character-wise paste
 	currLine := model.buffer.Line(model.cursor.Row)
-	insertPos := model.cursor.Col
+	insertPos := model.cursor.Col    // Rune index
+	lineRuneLen := runeLen(currLine) // Length in runes
 
 	// Check if the yanked text contains newlines (multi-line character-wise yank)
 	if strings.Contains(model.yankBuffer, "\n") {
@@ -605,16 +760,19 @@ func pasteAfter(model *editorModel) tea.Cmd {
 		// Handle the first line - insert at cursor position in current line
 		firstLine := lines[0]
 		remainderOfLine := ""
-		if insertPos < len(currLine) {
-			remainderOfLine = currLine[insertPos+1:]
+		// Convert insertPos+1 to byte index for getting remainder
+		if insertPos < lineRuneLen {
+			byteAfterCursor := runeToByteIndex(currLine, insertPos+1)
+			remainderOfLine = currLine[byteAfterCursor:]
 		}
 
 		// Set the first line with the content before cursor + first part of yanked text
-		if insertPos >= len(currLine) {
+		if insertPos >= lineRuneLen {
 			model.buffer.setLine(model.cursor.Row, currLine+firstLine)
 		} else {
+			byteAfterCursor := runeToByteIndex(currLine, insertPos+1)
 			model.buffer.setLine(model.cursor.Row,
-				currLine[:insertPos+1]+firstLine)
+				currLine[:byteAfterCursor]+firstLine)
 		}
 
 		// Insert middle lines as new lines
@@ -636,11 +794,11 @@ func pasteAfter(model *editorModel) tea.Cmd {
 		// Position cursor at the end of the last inserted line
 		model.cursor.Row = row + len(lines) - 1
 		if len(lines) > 1 {
-			// For multi-line pastes, position at the end of the last line's content
-			model.cursor.Col = len(lines[len(lines)-1])
+			// For multi-line pastes, position at the end of the last line's content (rune count)
+			model.cursor.Col = runeLen(lines[len(lines)-1])
 		} else {
-			// For single line pastes, position at the end of what was pasted
-			model.cursor.Col = insertPos + len(firstLine) + 1
+			// For single line pastes, position at the end of what was pasted (rune count)
+			model.cursor.Col = insertPos + runeLen(firstLine) + 1
 		}
 
 		if model.mode != ModeInsert && model.cursor.Col > 0 {
@@ -648,17 +806,24 @@ func pasteAfter(model *editorModel) tea.Cmd {
 		}
 	} else {
 		// Single-line paste - original behavior
-		if insertPos >= len(currLine) {
+		if insertPos >= lineRuneLen {
 			model.buffer.setLine(model.cursor.Row, currLine+model.yankBuffer)
 		} else {
+			byteAfterCursor := runeToByteIndex(currLine, insertPos+1)
 			model.buffer.setLine(model.cursor.Row,
-				currLine[:insertPos+1]+model.yankBuffer+currLine[insertPos+1:])
+				currLine[:byteAfterCursor]+model.yankBuffer+currLine[byteAfterCursor:])
 		}
 
-		model.cursor.Col = insertPos + len(model.yankBuffer) + 1
+		// Cursor position uses rune lengths, not byte lengths
+		model.cursor.Col = insertPos + runeLen(model.yankBuffer) + 1
 		if model.mode != ModeInsert && model.cursor.Col > 0 {
 			model.cursor.Col--
 		}
+	}
+
+	// Rebuild wrap map if word wrap is enabled
+	if model.wordWrap {
+		model.rebuildWrapMap()
 	}
 
 	model.ensureCursorVisible()
@@ -684,7 +849,8 @@ func pasteBefore(model *editorModel) tea.Cmd {
 
 	// Character-wise paste
 	currLine := model.buffer.Line(model.cursor.Row)
-	insertPos := model.cursor.Col
+	insertPos := model.cursor.Col                         // Rune index
+	byteInsertPos := runeToByteIndex(currLine, insertPos) // Byte index for slicing
 
 	// Check if the yanked text contains newlines (multi-line character-wise yank)
 	if strings.Contains(model.yankBuffer, "\n") {
@@ -693,16 +859,16 @@ func pasteBefore(model *editorModel) tea.Cmd {
 
 		// Handle the first line - insert at cursor position in current line
 		firstLine := lines[0]
-		newFirstLine := currLine[:insertPos] + firstLine
+		newFirstLine := currLine[:byteInsertPos] + firstLine
 		model.buffer.setLine(model.cursor.Row, newFirstLine)
 
 		// If this is the last line, append the remainder of the original line
 		if len(lines) == 1 {
-			model.buffer.setLine(model.cursor.Row, newFirstLine+currLine[insertPos:])
+			model.buffer.setLine(model.cursor.Row, newFirstLine+currLine[byteInsertPos:])
 		} else {
 			// Handle the last line - combine with remainder of current line
 			lastLineIndex := len(lines) - 1
-			lastLine := lines[lastLineIndex] + currLine[insertPos:]
+			lastLine := lines[lastLineIndex] + currLine[byteInsertPos:]
 
 			// Insert middle and last lines as new lines
 			row := model.cursor.Row
@@ -712,13 +878,13 @@ func pasteBefore(model *editorModel) tea.Cmd {
 			model.buffer.insertLine(row+lastLineIndex, lastLine)
 		}
 
-		// Position cursor appropriately depending on where the paste ended
+		// Position cursor appropriately depending on where the paste ended (use rune lengths)
 		if len(lines) > 1 {
 			// For multi-line pastes in pasteBefore, cursor stays at the insertion point
-			model.cursor.Col = insertPos + len(firstLine)
+			model.cursor.Col = insertPos + runeLen(firstLine)
 		} else {
 			// For single line pastes, position at the end of what was pasted
-			model.cursor.Col = insertPos + len(firstLine)
+			model.cursor.Col = insertPos + runeLen(firstLine)
 		}
 
 		if model.mode != ModeInsert && model.cursor.Col > 0 {
@@ -727,9 +893,15 @@ func pasteBefore(model *editorModel) tea.Cmd {
 	} else {
 		// Single-line paste - original behavior
 		model.buffer.setLine(model.cursor.Row,
-			currLine[:insertPos]+model.yankBuffer+currLine[insertPos:])
+			currLine[:byteInsertPos]+model.yankBuffer+currLine[byteInsertPos:])
 
-		model.cursor.Col = max(insertPos+len(model.yankBuffer)-1, 0)
+		// Cursor position uses rune lengths, not byte lengths
+		model.cursor.Col = max(insertPos+runeLen(model.yankBuffer)-1, 0)
+	}
+
+	// Rebuild wrap map if word wrap is enabled
+	if model.wordWrap {
+		model.rebuildWrapMap()
 	}
 
 	model.ensureCursorVisible()
@@ -751,6 +923,12 @@ func pasteLineAfter(model *editorModel) tea.Cmd {
 
 	model.cursor.Row = row + 1
 	model.cursor.Col = 0
+
+	// Rebuild wrap map if word wrap is enabled
+	if model.wordWrap {
+		model.rebuildWrapMap()
+	}
+
 	model.ensureCursorVisible()
 	return nil
 }
@@ -769,6 +947,12 @@ func pasteLineBefore(model *editorModel) tea.Cmd {
 	}
 
 	model.cursor.Col = 0
+
+	// Rebuild wrap map if word wrap is enabled
+	if model.wordWrap {
+		model.rebuildWrapMap()
+	}
+
 	model.ensureCursorVisible()
 	return nil
 }
@@ -799,6 +983,12 @@ func deleteVisualSelection(model *editorModel) tea.Cmd {
 	model.buffer.deleteRange(start, end)
 
 	model.cursor = start
+
+	// Rebuild wrap map if word wrap is enabled
+	if model.wordWrap {
+		model.rebuildWrapMap()
+	}
+
 	model.ensureCursorVisible()
 
 	return switchMode(model, ModeNormal)
@@ -823,6 +1013,11 @@ func replaceVisualSelectionWithYank(model *editorModel) tea.Cmd {
 		model.cursor.Col = max(insertPos+len(model.yankBuffer)-1, 0)
 	}
 
+	// Rebuild wrap map if word wrap is enabled
+	if model.wordWrap {
+		model.rebuildWrapMap()
+	}
+
 	model.ensureCursorVisible()
 	return switchMode(model, ModeNormal)
 }
@@ -833,7 +1028,9 @@ func performWordOperation(model *editorModel, operation string) tea.Cmd {
 		return nil
 	}
 
-	word := model.buffer.Line(model.cursor.Row)[start:end]
+	// Use runeSubstring for proper Unicode handling
+	line := model.buffer.Line(model.cursor.Row)
+	word := runeSubstring(line, start, end)
 
 	if operation == "delete" || operation == "change" {
 		model.buffer.saveUndoState(model.cursor)
@@ -851,11 +1048,16 @@ func performWordOperation(model *editorModel, operation string) tea.Cmd {
 		model.yankHighlight.IsLinewise = false
 		model.yankHighlight.Active = true
 	case "delete", "change":
-
-		line := model.buffer.Line(model.cursor.Row)
-		newLine := line[:start] + line[end:]
+		// Use runeSubstring for proper Unicode handling
+		lineRuneLen := runeLen(line)
+		newLine := runeSubstring(line, 0, start) + runeSubstring(line, end, lineRuneLen)
 		model.buffer.setLine(model.cursor.Row, newLine)
 		model.cursor.Col = start
+
+		// Rebuild wrap map if word wrap is enabled
+		if model.wordWrap {
+			model.rebuildWrapMap()
+		}
 
 		if operation == "change" {
 			return switchMode(model, ModeInsert)
@@ -880,35 +1082,37 @@ func changeInnerWord(model *editorModel) tea.Cmd {
 
 func getWordBoundary(model *editorModel) (int, int) {
 	line := model.buffer.Line(model.cursor.Row)
-	if len(line) == 0 {
+	runes := []rune(line)
+	if len(runes) == 0 {
 		return 0, 0
 	}
 
 	col := model.cursor.Col
-	if col >= len(line) {
-		col = len(line) - 1
+	if col >= len(runes) {
+		col = len(runes) - 1
 	}
 
 	start := col
 
-	if isWordSeparator(line[col]) {
-		for start > 0 && isWordSeparator(line[start-1]) {
+	// Use rune-based word boundary detection for proper Unicode handling
+	if isWordSeparatorRune(runes[col]) {
+		for start > 0 && isWordSeparatorRune(runes[start-1]) {
 			start--
 		}
 	} else {
-		for start > 0 && !isWordSeparator(line[start-1]) {
+		for start > 0 && !isWordSeparatorRune(runes[start-1]) {
 			start--
 		}
 	}
 
 	end := col
 
-	if isWordSeparator(line[col]) {
-		for end < len(line)-1 && isWordSeparator(line[end+1]) {
+	if isWordSeparatorRune(runes[col]) {
+		for end < len(runes)-1 && isWordSeparatorRune(runes[end+1]) {
 			end++
 		}
 	} else {
-		for end < len(line)-1 && !isWordSeparator(line[end+1]) {
+		for end < len(runes)-1 && !isWordSeparatorRune(runes[end+1]) {
 			end++
 		}
 	}
@@ -916,14 +1120,22 @@ func getWordBoundary(model *editorModel) (int, int) {
 	return start, end + 1
 }
 
+// isWordSeparatorRune checks if a rune is a word separator.
+// Non-ASCII letters (Chinese, Japanese, etc.) are NOT separators.
+func isWordSeparatorRune(r rune) bool {
+	switch r {
+	case ' ', '\t', '.', ',', ';', ':', '!', '?',
+		'(', ')', '[', ']', '{', '}', '<', '>',
+		'/', '\\', '+', '-', '*', '&', '^', '%',
+		'$', '#', '@', '=', '|', '`', '~', '"', '\'':
+		return true
+	default:
+		return false
+	}
+}
+
+// isWordSeparator is deprecated - use isWordSeparatorRune instead.
+// Kept for backward compatibility with any remaining callers.
 func isWordSeparator(ch byte) bool {
-	return ch == ' ' || ch == '\t' || ch == '.' || ch == ',' ||
-		ch == ';' || ch == ':' || ch == '!' || ch == '?' ||
-		ch == '(' || ch == ')' || ch == '[' || ch == ']' ||
-		ch == '{' || ch == '}' || ch == '<' || ch == '>' ||
-		ch == '/' || ch == '\\' || ch == '+' || ch == '-' ||
-		ch == '*' || ch == '&' || ch == '^' || ch == '%' ||
-		ch == '$' || ch == '#' || ch == '@' || ch == '=' ||
-		ch == '|' || ch == '`' || ch == '~' || ch == '"' ||
-		ch == '\''
+	return isWordSeparatorRune(rune(ch))
 }
