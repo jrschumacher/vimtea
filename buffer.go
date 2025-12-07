@@ -17,10 +17,13 @@ type Buffer interface {
 	// Lines returns all lines in the buffer as a string slice
 	Lines() []string
 
+	// Line returns the content of a single line at the given row
+	Line(row int) string
+
 	// LineCount returns the number of lines in the buffer
 	LineCount() int
 
-	// LineLength returns the length of the line at the given row
+	// LineLength returns the length of the line at the given row (in runes)
 	LineLength(row int) int
 
 	// VisualLineLength returns the visual length of the line at the given row

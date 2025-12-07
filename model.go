@@ -16,65 +16,6 @@ import (
 	"golang.design/x/clipboard"
 )
 
-// EditorMode represents the current mode of the editor
-type EditorMode int
-
-type EditorModeMsg struct {
-	Mode EditorMode
-}
-
-const (
-	// ModeNormal is the default mode for navigation and commands
-	ModeNormal EditorMode = iota
-	// ModeInsert is for inserting and editing text
-	ModeInsert
-	// ModeVisual is for selecting text
-	ModeVisual
-	// ModeCommand is for entering commands with a colon prompt
-	ModeCommand
-)
-
-// cursorBlinkMsg is used for cursor blinking animation
-type cursorBlinkMsg time.Time
-
-// String returns the string representation of the editor mode
-func (m EditorMode) String() string {
-	return [...]string{"NORMAL", "INSERT", "VISUAL", "COMMAND"}[m]
-}
-
-// Editor defines the interface for interacting with the editor component
-type Editor interface {
-	// Implements the bubbletea.Model interface
-	tea.Model
-
-	// AddBinding registers a new key binding
-	AddBinding(binding KeyBinding)
-
-	// AddCommand registers a new command that can be executed in command mode
-	AddCommand(name string, cmd CommandFn)
-
-	// GetBuffer returns the current buffer
-	GetBuffer() Buffer
-
-	// GetMode returns the current editor mode
-	GetMode() EditorMode
-
-	// SetMode changes the current editor mode
-	SetMode(mode EditorMode) tea.Cmd
-
-	// SetStatusMessage sets the status message displayed in the status bar
-	SetStatusMessage(msg string) tea.Cmd
-
-	// SetSize updates the editor's dimensions when the terminal window is resized
-	SetSize(width, height int) (tea.Model, tea.Cmd)
-
-	// Tick sends a tick message to the editor
-	Tick() tea.Cmd
-
-	// Reset restores the editor to its initial state
-	Reset() tea.Cmd
-}
-
 // editorModel implements the Editor interface and maintains the editor state
 type editorModel struct {
 	buffer         *buffer // Text buffer with undo/redo
@@ -118,8 +59,9 @@ type editorModel struct {
 
 	yankHighlight yankHighlight
 
-	registry *BindingRegistry // Registry for key bindings
-	commands *CommandRegistry // Registry for commands
+	registry    *BindingRegistry // Registry for key bindings
+	commands    *CommandRegistry // Registry for commands
+	vimRegistry *VimRegistry     // Registry for operators, motions, text objects
 
 	// Word wrap settings
 	wordWrap  bool       // Whether word wrap is enabled
@@ -127,57 +69,8 @@ type editorModel struct {
 	wrapMap   []WrapInfo // Cached wrap information for each line
 }
 
-// options holds configuration options for creating a new editor
-type options struct {
-	Content                string         // Initial content for the editor
-	EnableCommandMode      bool           // Whether to enable command mode
-	EnableStatusBar        bool           // Whether to show the status bar
-	DefaultSyntaxTheme     string         // Syntax highlighting theme
-	BlinkInterval          time.Duration  // Cursor blink interval
-	TextStyle              lipgloss.Style // Style for regular text
-	LineNumberStyle        lipgloss.Style // Style for line numbers
-	CurrentLineNumberStyle lipgloss.Style // Style for current line number
-	StatusStyle            lipgloss.Style // Style for status bar
-	CursorStyle            lipgloss.Style // Style for cursor
-	CommandStyle           lipgloss.Style // Style for command line
-	SelectedStyle          lipgloss.Style // Style for selected text
-	FileName               string         // Filename for syntax highlighting
-	RelativeNumbers        bool           // Whether to show relative line numbers
-	FullScreen             bool           // Whether to use the full terminal screen
-	WordWrap               bool           // Whether to enable word wrap
-	WrapWidth              int            // Wrap width (0 = viewport width)
-}
-
-// EditorOption is a function that modifies the editor options
-type EditorOption func(*options)
-
-// NewEditor creates a new editor instance with the provided options
-func NewEditor(opts ...EditorOption) Editor {
-	options := &options{
-		Content:                "",
-		EnableCommandMode:      true,
-		EnableStatusBar:        true,
-		DefaultSyntaxTheme:     "catppuccin-macchiato",
-		BlinkInterval:          1 * time.Second,
-		TextStyle:              textStyle,
-		LineNumberStyle:        lineNumberStyle,
-		CurrentLineNumberStyle: currentLineNumberStyle,
-		StatusStyle:            statusStyle,
-		CursorStyle:            cursorStyle,
-		CommandStyle:           commandStyle,
-		SelectedStyle:          selectedStyle,
-		FileName:               "",
-		RelativeNumbers:        false,
-		FullScreen:             false,
-		WordWrap:               false, // Word wrap disabled by default
-		WrapWidth:              0,     // 0 = use viewport width
-	}
-
-	// Apply all options
-	for _, opt := range opts {
-		opt(options)
-	}
-
+// createEditor creates the internal editor model from options
+func createEditor(options *editorOptions) Editor {
 	cpErr := clipboard.Init()
 
 	m := &editorModel{
@@ -206,6 +99,7 @@ func NewEditor(opts ...EditorOption) Editor {
 		yankHighlight:  newYankHighlight(),
 		registry:       newBindingRegistry(),
 		commands:       newCommandRegistry(),
+		vimRegistry:    NewVimRegistry(),
 		initialContent: options.Content,
 
 		wordWrap:  options.WordWrap,
@@ -229,13 +123,6 @@ func NewEditor(opts ...EditorOption) Editor {
 	// Register default key bindings
 	registerBindings(m)
 	return m
-}
-
-// cursorBlinkCmd creates a command that triggers cursor blinking animation
-func cursorBlinkCmd() tea.Cmd {
-	return tea.Tick(time.Second*1, func(t time.Time) tea.Msg {
-		return cursorBlinkMsg(t)
-	})
 }
 
 // Init initializes the editor model and returns the cursor blink command
@@ -584,6 +471,55 @@ func (m *editorModel) AddCommand(name string, cmd CommandFn) {
 	m.commands.Register(name, internalCmd)
 }
 
+// AddOperator registers a custom operator and creates bindings for all motions/text objects
+func (m *editorModel) AddOperator(key string, op Operator, description string) {
+	m.vimRegistry.RegisterOperator(key, op, description)
+	m.registerNewVimBindings(key, "", "")
+}
+
+// AddMotion registers a custom motion and creates bindings for all operators
+func (m *editorModel) AddMotion(key string, motion Motion, description string) {
+	m.vimRegistry.RegisterMotion(key, motion, description)
+	m.registerNewVimBindings("", key, "")
+}
+
+// AddTextObject registers a custom text object and creates bindings for all operators
+func (m *editorModel) AddTextObject(key string, obj TextObject, description string) {
+	m.vimRegistry.RegisterTextObject(key, obj, description)
+	m.registerNewVimBindings("", "", key)
+}
+
+// registerNewVimBindings registers bindings for newly added operators, motions, or text objects
+func (m *editorModel) registerNewVimBindings(newOpKey, newMotionKey, newObjKey string) {
+	for _, binding := range m.vimRegistry.ComposedBindings() {
+		// Only register bindings that involve the new key
+		if newOpKey != "" && binding.OperatorKey != newOpKey {
+			continue
+		}
+		if newMotionKey != "" && binding.TargetKey != newMotionKey {
+			continue
+		}
+		if newObjKey != "" && binding.TargetKey != newObjKey {
+			continue
+		}
+
+		b := binding
+		cmd := func(model *editorModel) tea.Cmd {
+			if b.IsTextObject {
+				return m.vimRegistry.ExecuteWithTextObject(model, b.OperatorKey, b.TargetKey)
+			}
+			return m.vimRegistry.ExecuteWithMotion(model, b.OperatorKey, b.TargetKey)
+		}
+
+		m.registry.Add(b.Key, cmd, ModeNormal, b.Description)
+	}
+}
+
+// GetVimBindings returns help text for all vim-style bindings
+func (m *editorModel) GetVimBindings() string {
+	return m.vimRegistry.GenerateHelp()
+}
+
 // GetMode returns the current editor mode
 func (m *editorModel) GetMode() EditorMode {
 	return m.mode
@@ -621,14 +557,6 @@ func (m *editorModel) SetStatusMessage(msg string) tea.Cmd {
 	}
 }
 
-// SetStatusMsg creates a command that sets the status message
-// This can be used by external components to update the editor's status message
-func SetStatusMsg(msg string) tea.Cmd {
-	return func() tea.Msg {
-		return statusMessageMsg(msg)
-	}
-}
-
 // Reset restores the editor to its initial state
 func (m *editorModel) Reset() tea.Cmd {
 	// Save current state for undo if needed
@@ -656,131 +584,4 @@ func (m *editorModel) Reset() tea.Cmd {
 
 	// Return a command that updates the status message
 	return SetStatusMsg("Editor reset")
-}
-
-// statusMessageMsg is a message type for updating the status message
-type statusMessageMsg string
-
-// WithContent sets the initial content for the editor
-func WithContent(content string) EditorOption {
-	return func(o *options) {
-		o.Content = content
-	}
-}
-
-// WithEnableModeCommand enables or disables command mode (:commands)
-func WithEnableModeCommand(enable bool) EditorOption {
-	return func(o *options) {
-		o.EnableCommandMode = enable
-	}
-}
-
-// WithEnableStatusBar enables or disables the status bar at the bottom
-func WithEnableStatusBar(enable bool) EditorOption {
-	return func(o *options) {
-		o.EnableStatusBar = enable
-	}
-}
-
-// WithDefaultSyntaxTheme sets the syntax highlighting theme
-// Available themes include "catppuccin-macchiato" and others
-func WithDefaultSyntaxTheme(theme string) EditorOption {
-	return func(o *options) {
-		o.DefaultSyntaxTheme = theme
-	}
-}
-
-// WithBlinkInterval sets the cursor blink interval duration
-func WithBlinkInterval(interval time.Duration) EditorOption {
-	return func(o *options) {
-		o.BlinkInterval = interval
-	}
-}
-
-// WithTextStyle sets the style for regular text
-func WithTextStyle(style lipgloss.Style) EditorOption {
-	return func(o *options) {
-		o.TextStyle = style
-	}
-}
-
-// WithLineNumberStyle sets the style for line numbers
-func WithLineNumberStyle(style lipgloss.Style) EditorOption {
-	return func(o *options) {
-		o.LineNumberStyle = style
-	}
-}
-
-// WithCurrentLineNumberStyle sets the style for the current line number
-func WithCurrentLineNumberStyle(style lipgloss.Style) EditorOption {
-	return func(o *options) {
-		o.CurrentLineNumberStyle = style
-	}
-}
-
-// WithStatusStyle sets the style for the status bar
-func WithStatusStyle(style lipgloss.Style) EditorOption {
-	return func(o *options) {
-		o.StatusStyle = style
-	}
-}
-
-// WithCursorStyle sets the style for the cursor
-func WithCursorStyle(style lipgloss.Style) EditorOption {
-	return func(o *options) {
-		o.CursorStyle = style
-	}
-}
-
-// WithCommandStyle sets the style for the command line
-func WithCommandStyle(style lipgloss.Style) EditorOption {
-	return func(o *options) {
-		o.CommandStyle = style
-	}
-}
-
-// WithSelectedStyle sets the style for selected text
-func WithSelectedStyle(style lipgloss.Style) EditorOption {
-	return func(o *options) {
-		o.SelectedStyle = style
-	}
-}
-
-// WithFileName sets the filename for syntax highlighting
-func WithFileName(fileName string) EditorOption {
-	return func(o *options) {
-		o.FileName = fileName
-	}
-}
-
-// WithRelativeNumbers enables or disables relative line numbering
-// When enabled, line numbers show the distance from the current line
-func WithRelativeNumbers(enable bool) EditorOption {
-	return func(o *options) {
-		o.RelativeNumbers = enable
-	}
-}
-
-func WithFullScreen() EditorOption {
-	return func(o *options) {
-		o.FullScreen = true
-	}
-}
-
-// WithWordWrap enables or disables soft word wrapping.
-// When enabled, long lines are visually wrapped within the viewport
-// while maintaining the underlying buffer as single logical lines.
-func WithWordWrap(enable bool) EditorOption {
-	return func(o *options) {
-		o.WordWrap = enable
-	}
-}
-
-// WithWrapWidth sets the wrap width for word wrapping.
-// A value of 0 (default) means use the viewport width.
-// A positive value sets a fixed wrap width.
-func WithWrapWidth(width int) EditorOption {
-	return func(o *options) {
-		o.WrapWidth = width
-	}
 }

@@ -20,6 +20,11 @@ func (w *wrappedBuffer) Lines() []string {
 	return w.m.buffer.lines
 }
 
+// Line returns the content of a single line at the given row
+func (w *wrappedBuffer) Line(row int) string {
+	return w.m.buffer.Line(row)
+}
+
 // LineCount returns the number of lines in the buffer
 func (w *wrappedBuffer) LineCount() int {
 	return w.m.buffer.lineCount()

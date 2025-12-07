@@ -2,108 +2,20 @@
 package vimtea
 
 import (
-	"unicode/utf8"
-
-	"github.com/mattn/go-runewidth"
+	"github.com/kujtimiihoxha/vimtea/text"
 )
 
-// runeSubstring returns a substring using character (rune) indices, not byte indices.
-// This is safe for multi-byte UTF-8 characters.
-func runeSubstring(s string, start, end int) string {
-	runes := []rune(s)
-	if start < 0 {
-		start = 0
-	}
-	if end > len(runes) {
-		end = len(runes)
-	}
-	if start >= end {
-		return ""
-	}
-	return string(runes[start:end])
-}
-
-// runeLen returns the number of runes (characters) in a string.
-func runeLen(s string) int {
-	return utf8.RuneCountInString(s)
-}
-
-// runeWidth returns the display width of a rune in terminal cells.
-// Wide characters (CJK, emojis) return 2, normal characters return 1.
-// Uses go-runewidth for accurate terminal width calculation.
-func runeWidth(r rune) int {
-	// Tabs are handled separately by the caller
-	if r == '\t' {
-		return 1 // Placeholder, tabs handled elsewhere
-	}
-	return runewidth.RuneWidth(r)
-}
-
-// stringWidth returns the display width of a string in terminal cells.
-func stringWidth(s string) int {
-	return runewidth.StringWidth(s)
-}
-
-// runeToByteIndex converts a rune index to a byte index in a string.
-// If runeIdx is beyond the string length, returns the byte length.
-func runeToByteIndex(s string, runeIdx int) int {
-	if runeIdx <= 0 {
-		return 0
-	}
-
-	byteIdx := 0
-	runeCount := 0
-	for byteIdx < len(s) && runeCount < runeIdx {
-		_, size := utf8.DecodeRuneInString(s[byteIdx:])
-		byteIdx += size
-		runeCount++
-	}
-	return byteIdx
-}
-
-// byteToRuneIndex converts a byte index to a rune index in a string.
-// If byteIdx is in the middle of a multi-byte character, returns the rune index
-// of that character (rounds down to the start of the character).
-func byteToRuneIndex(s string, byteIdx int) int {
-	if byteIdx <= 0 {
-		return 0
-	}
-	if byteIdx >= len(s) {
-		return utf8.RuneCountInString(s)
-	}
-
-	// Iterate through the string, tracking byte position and rune index.
-	// Return the rune index when we find the rune that contains byteIdx.
-	runeIdx := 0
-	currentBytePos := 0
-	for _, r := range s {
-		runeSize := utf8.RuneLen(r)
-		// If byteIdx falls within this rune's byte range, return this rune index
-		if byteIdx >= currentBytePos && byteIdx < currentBytePos+runeSize {
-			return runeIdx
-		}
-		currentBytePos += runeSize
-		runeIdx++
-	}
-	return runeIdx
-}
-
-// runeAt returns the rune at the given rune index in a string.
-// Returns utf8.RuneError if the index is out of bounds.
-func runeAt(s string, runeIdx int) rune {
-	if runeIdx < 0 {
-		return utf8.RuneError
-	}
-
-	runeCount := 0
-	for _, r := range s {
-		if runeCount == runeIdx {
-			return r
-		}
-		runeCount++
-	}
-	return utf8.RuneError
-}
+// Package-level aliases for text utilities (used throughout vimtea)
+// These provide convenient lowercase access to the text package functions.
+var (
+	runeSubstring   = text.RuneSubstring
+	runeLen         = text.RuneLen
+	runeWidth       = text.RuneWidth
+	stringWidth     = text.StringWidth
+	runeToByteIndex = text.RuneToByteIndex
+	byteToRuneIndex = text.ByteToRuneIndex
+	runeAt          = text.RuneAt
+)
 
 // BufferPos represents a position in the actual text buffer
 type BufferPos struct {
